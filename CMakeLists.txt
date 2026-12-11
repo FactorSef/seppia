@@ -207,7 +207,7 @@ seppia_static_library(seppia_model_inkling2_host
   src/models/inkling2/probe.cpp
   src/models/inkling2/prompt_format.cpp
 )
-target_link_libraries(seppia_model_inkling2_host PUBLIC seppia_core_host seppia_text)
+target_link_libraries(seppia_model_inkling2_host PUBLIC seppia_core_host seppia_text seppia_lora_host)
 target_link_libraries(seppia_model_inkling2_host PRIVATE nlohmann_json::nlohmann_json)
 
 seppia_static_library(seppia_model_qwen4_host
@@ -422,6 +422,7 @@ if(SEPPIA_ENABLE_CUDA)
     seppia_model_inkling2_host
     seppia_models_common
     seppia_kernels_control
+    seppia_lora
   )
 
   set(DRAFT_SHORTLIST_INC "${CMAKE_BINARY_DIR}/generated/models/inkling2/kernels/draft/draft_shortlist.inc")
@@ -610,10 +611,12 @@ if(SEPPIA_BUILD_TESTS)
 
     seppia_add_test(cpu core_cuda_memory tests/cpu/core_cuda_memory.cpp seppia_core_cuda)
     seppia_add_test(cpu nn_ctx tests/cpu/nn_ctx.cpp seppia_nn)
+    seppia_add_test(l0 tier_disk_pinned tests/l0/tier_disk_pinned.cpp seppia_tier_cuda)
     seppia_add_test(l0 nn_primitives tests/l0/nn_primitives.cpp seppia_models_common seppia_gpu_cuda)
     seppia_add_test(l0 models_lora_fold tests/l0/models_lora_fold.cpp seppia_lora seppia_gpu_cuda)
     seppia_add_test(l0 kernels_dense_gemv tests/l0/kernels_dense_gemv.cpp seppia_kernels_dense seppia_gpu_cuda seppia_models_common_host)
     seppia_add_test(l0 kernels_moe_experts tests/l0/kernels_moe_experts.cpp seppia_kernels_moe seppia_gpu_cuda seppia_models_common_host)
+    seppia_add_test(l0 kernels_moe_lora tests/l0/kernels_moe_lora.cpp seppia_nn seppia_kernels_moe seppia_gpu_cuda)
     seppia_add_test(l0 kernels_moe_cache tests/l0/kernels_moe_cache.cpp seppia_kernels_moe seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_decode tests/l0/kernels_attn_decode.cpp seppia_kernels_attn seppia_gpu_cuda)
     seppia_add_test(l0 kernels_attn_lb tests/l0/kernels_attn_lb.cpp seppia_kernels_attn seppia_gpu_cuda)

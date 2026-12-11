@@ -915,6 +915,7 @@ int main() {
             ok &= run_prefill_case(ctx, rng, fmt, 0, 500, true);
             ok &= run_prefill_case(ctx, rng, fmt, 517, 153, true);
             ok &= run_prefill_case(ctx, rng, fmt, 517, 153, false);
+            ok &= run_prefill_case(ctx, rng, fmt, 1200, 160, true);
         }
         SEPPIA_TEST_CHECK(ok);
     });

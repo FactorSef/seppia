@@ -37,35 +37,52 @@ struct PackBlockSmem {
     static constexpr int k_bytes = k_vit_off + k_pack_nw * ViterbiWarpSmem<B>::k_bytes;
 };
 
+struct PackBlockParams {
+    const uint16_t* src0 = nullptr;
+    const uint16_t* src1 = nullptr;
+    const uint16_t* win0 = nullptr;
+    const uint16_t* win1 = nullptr;
+    char* cache0 = nullptr;
+    char* cache1 = nullptr;
+    char* aux_cache = nullptr;
+    int64_t pos0 = 0;
+    int64_t b_start = 0;
+    int n_blocks = 0;
+    int kv_base = 0;
+};
+
 template <int B>
 __global__ void __launch_bounds__(k_pack_nt, 2)
-pack_seal_blocks_kernel(const uint16_t* __restrict__ src, const uint16_t* __restrict__ win,
-                        int64_t pos0, int64_t b_start, int n_blocks, int kv,
-                        char* __restrict__ cache, char* __restrict__ aux_cache) {
+pack_seal_blocks_kernel(const PackBlockParams p) {
     using S = PackBlockSmem<B>;
     constexpr std::size_t k_blk_bytes = static_cast<std::size_t>(B * 256 + 32);
 
     extern __shared__ __align__(16) char smc[];
-    const int bi_local = blockIdx.x / k_hkv;
-    const int g = blockIdx.x % k_hkv;
-    if (bi_local >= n_blocks) return;
-    const int64_t bi = b_start + bi_local;
-    const int warp = threadIdx.x >> 5;
-    const int lane = threadIdx.x & 31;
+    const int bi_local = static_cast<int>(blockIdx.x) / k_hkv;
+    const int g = static_cast<int>(blockIdx.x) % k_hkv;
+    if (bi_local >= p.n_blocks) return;
+    const bool is_second = (blockIdx.y != 0u);
+    const int kv = p.kv_base + (is_second ? 1 : 0);
+    const uint16_t* const src = is_second ? p.src1 : p.src0;
+    const uint16_t* const win = is_second ? p.win1 : p.win0;
+    char* const cache = is_second ? p.cache1 : p.cache0;
+    const int64_t bi = p.b_start + bi_local;
+    const int warp = static_cast<int>(threadIdx.x) >> 5;
+    const int lane = static_cast<int>(threadIdx.x) & 31;
 
     auto* const s_rows = reinterpret_cast<uint16_t*>(smc + S::k_rows_off);
     auto* const s_mu = reinterpret_cast<float*>(smc + S::k_mu_off);
 
     for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
         const int64_t t = bi * k_seal_blk + slot;
-        if (t < pos0) {
+        if (t < p.pos0) {
             const int rslot = static_cast<int>((t - k_seal_sink) & (k_seal_ring - 1));
             const uint2 u = *reinterpret_cast<const uint2*>(
                 win + (static_cast<std::size_t>(g) * k_seal_ring + rslot) * k_d + 4 * lane);
             *reinterpret_cast<uint2*>(s_rows + slot * k_d + 4 * lane) = u;
         } else {
             float x[4];
-            load_bf16x4(src + (static_cast<std::size_t>(t - pos0) * k_hkv + g) * k_d + 4 * lane, x);
+            load_bf16x4(src + (static_cast<std::size_t>(t - p.pos0) * k_hkv + g) * k_d + 4 * lane, x);
             rotate_seal(x, lane);
             store_bf16x4(s_rows + slot * k_d + 4 * lane, x);
         }
@@ -79,7 +96,7 @@ pack_seal_blocks_kernel(const uint16_t* __restrict__ src, const uint16_t* __rest
         uint16_t u_pack = 0u;
         quantize_bms_mean(mu, m_bf16, u_pack, mu_hat);
         char* const aux_blk =
-            aux_cache + (static_cast<std::size_t>(bi) * k_hkv + g) * k_seal_aux_bytes;
+            p.aux_cache + (static_cast<std::size_t>(bi) * k_hkv + g) * k_seal_aux_bytes;
         write_bms_aux(aux_blk, kv, u_pack, m_bf16, lane);
 #pragma unroll
         for (int e = 0; e < 4; ++e) s_mu[4 * lane + e] = mu_hat[e];
@@ -92,14 +109,27 @@ pack_seal_blocks_kernel(const uint16_t* __restrict__ src, const uint16_t* __rest
 
     char* const blk = cache + (static_cast<std::size_t>(bi) * k_hkv + g) * k_blk_bytes;
     char* const vit_smem = smc + S::k_vit_off + warp * ViterbiWarpSmem<B>::k_bytes;
-    for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
-        float x[4], z[4];
-        load_bf16x4(s_rows + slot * k_d + 4 * lane, x);
-        uint16_t a_bf16 = 0u;
-        prepare_residual(x, mu_hat, z, a_bf16);
-        auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
-        seal_viterbi_warp<B>(z, dst_words, vit_smem, lane);
-        if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
+    auto encode_slots = [&](auto&& run_viterbi) {
+        for (int slot = warp; slot < k_seal_blk; slot += k_pack_nw) {
+            float x[4], z[4];
+            load_bf16x4(s_rows + slot * k_d + 4 * lane, x);
+            uint16_t a_bf16 = 0u;
+            prepare_residual(x, mu_hat, z, a_bf16);
+            auto* const dst_words = reinterpret_cast<uint32_t*>(blk + slot * B * 16);
+            run_viterbi(z, dst_words);
+            if (lane == 0) reinterpret_cast<uint16_t*>(blk + B * 256)[slot] = a_bf16;
+        }
+    };
+    if constexpr (B == 2) {
+        float cb_f[32];
+        seal_precompute_cb_f32_b2(cb_f, lane);
+        encode_slots([&](const float (&z)[4], uint32_t* dst_words) {
+            seal_viterbi_warp_b2<128>(z, cb_f, dst_words, vit_smem, lane);
+        });
+    } else {
+        encode_slots([&](const float (&z)[4], uint32_t* dst_words) {
+            seal_viterbi_warp<B>(z, dst_words, vit_smem, lane);
+        });
     }
 }
 
@@ -247,14 +277,11 @@ compact_seal_kernel(uint16_t* __restrict__ k_sink, uint16_t* __restrict__ v_sink
 }
 
 template <int B>
-void launch_pack_seal_blocks(const uint16_t* src, const uint16_t* win, int64_t pos0,
-                             int64_t b_start, int n_blocks, int kv, char* cache, char* aux_cache,
-                             cudaStream_t stream) {
+void launch_pack_seal_blocks(const PackBlockParams& p, int kv_count, cudaStream_t stream) {
     constexpr std::size_t k_smem = static_cast<std::size_t>(PackBlockSmem<B>::k_bytes);
     set_dynamic_smem_once(pack_seal_blocks_kernel<B>, k_smem, true);
-    const unsigned grid = static_cast<unsigned>(n_blocks * k_hkv);
-    pack_seal_blocks_kernel<B><<<grid, k_pack_nt, k_smem, stream>>>(
-        src, win, pos0, b_start, n_blocks, kv, cache, aux_cache);
+    const dim3 grid(static_cast<unsigned>(p.n_blocks * k_hkv), static_cast<unsigned>(kv_count));
+    pack_seal_blocks_kernel<B><<<grid, k_pack_nt, k_smem, stream>>>(p);
     CUDA_CHECK(cudaGetLastError());
 }
 
@@ -276,14 +303,33 @@ void run_pack_seal(const PackKv& args, cudaStream_t stream) {
     const int64_t b_end = n_end / k_seal_blk;
     if (b_end > b_start) {
         const int n_blocks = static_cast<int>(b_end - b_start);
-        launch_pack_seal_blocks<B_K>(static_cast<const uint16_t*>(args.k),
-                                     static_cast<const uint16_t*>(args.k_win), args.pos0, b_start,
-                                     n_blocks, 0, static_cast<char*>(args.k_cache),
-                                     static_cast<char*>(args.aux_cache), stream);
-        launch_pack_seal_blocks<B_V>(static_cast<const uint16_t*>(args.v),
-                                     static_cast<const uint16_t*>(args.v_win), args.pos0, b_start,
-                                     n_blocks, 1, static_cast<char*>(args.v_cache),
-                                     static_cast<char*>(args.aux_cache), stream);
+        auto make_params = [&](const void* src0, const void* win0, void* cache0, int kv_base,
+                               const void* src1 = nullptr, const void* win1 = nullptr,
+                               void* cache1 = nullptr) {
+            return PackBlockParams{
+                .src0 = static_cast<const uint16_t*>(src0),
+                .src1 = static_cast<const uint16_t*>(src1),
+                .win0 = static_cast<const uint16_t*>(win0),
+                .win1 = static_cast<const uint16_t*>(win1),
+                .cache0 = static_cast<char*>(cache0),
+                .cache1 = static_cast<char*>(cache1),
+                .aux_cache = static_cast<char*>(args.aux_cache),
+                .pos0 = args.pos0,
+                .b_start = b_start,
+                .n_blocks = n_blocks,
+                .kv_base = kv_base,
+            };
+        };
+        if constexpr (B_K == B_V) {
+            launch_pack_seal_blocks<B_K>(
+                make_params(args.k, args.k_win, args.k_cache, 0, args.v, args.v_win, args.v_cache),
+                2, stream);
+        } else {
+            launch_pack_seal_blocks<B_K>(make_params(args.k, args.k_win, args.k_cache, 0), 1,
+                                         stream);
+            launch_pack_seal_blocks<B_V>(make_params(args.v, args.v_win, args.v_cache, 1), 1,
+                                         stream);
+        }
     }
 
     const int64_t sink_lo = args.pos0 < k_seal_sink ? args.pos0 : k_seal_sink;

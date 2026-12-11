@@ -51,7 +51,7 @@ Inkling2Runtime::Inkling2Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     stream_ = cuda::OwnedStream::create();
     capture_stream_ = cuda::OwnedStream::create();
 
-    weights_ = load_weights(cfg_.model_path, cfg_.policy, stream_.get());
+    weights_ = load_weights(cfg_.model_path, cfg_.policy, stream_.get(), cfg_.loras);
     resolved_policy_ = weights_->resolved_policy;
     model_hash_ = weights_->model_hash;
 
@@ -164,7 +164,7 @@ void Inkling2Runtime::finalize_ctx_and_graphs(int fitted_ctx_tokens) {
     scratch_->reset_counters(stream_.get());
     inkling2::reset_state(*state_, stream_.get());
 
-    if (cfg_.use_pruned_unembed && !pruned_unembed_.ready &&
+    if (cfg_.use_pruned_unembed && !pruned_unembed_.ready && cfg_.facts.cc_major < 10 &&
         weights_->unembed.data != nullptr && weights_->unembed.row_map == nullptr &&
         weights_->unembed.cols == head::pruned::k_hidden &&
         (weights_->unembed.format == weights::DenseFormat::int8 ||

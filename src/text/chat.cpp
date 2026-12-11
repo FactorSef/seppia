@@ -74,6 +74,7 @@ namespace {
 
 constexpr std::string_view k_replacement = "\xEF\xBF\xBD";
 constexpr std::string_view k_function_open = "<function=";
+constexpr int k_think_tool_probe_tokens = 16;
 constexpr std::string_view k_function_close = "</function>";
 constexpr std::string_view k_param_open = "<parameter=";
 constexpr std::string_view k_param_close = "</parameter>";
@@ -359,6 +360,7 @@ const Json* param_schema(const Json& tools, std::string_view function, std::stri
         const Json* name = get_field(*fn, "name");
         if (name == nullptr || !name->is_string() || name->get_ref<const std::string&>() != function) continue;
         const Json* params = get_field(*fn, "parameters");
+        if (params == nullptr) params = get_field(*fn, "input_schema");
         const Json* props = params != nullptr ? get_field(*params, "properties") : nullptr;
         if (props == nullptr) return nullptr;
         const auto it = props->find(std::string(param));
@@ -388,6 +390,10 @@ std::string coerce_param(const Json& tools, std::string_view function, std::stri
                          std::string_view raw) {
     const Json* schema = param_schema(tools, function, param);
     if (schema == nullptr || !is_string_schema(*schema)) {
+        const std::string_view lit = parse::trim_ascii(raw);
+        if (lit == "True") return "true";
+        if (lit == "False") return "false";
+        if (lit == "None") return "null";
         try {
             const Json value = py::json_loads(raw);
             if (!value.is_number_float() || std::isfinite(value.get<double>())) return py::json_dumps(value);
@@ -783,11 +789,14 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
         }
         tool_schemas = tools;
     }
+    const bool has_tools = tools.is_array() && !tools.empty();
     context["messages"] = std::move(msgs);
     context["tools"] = std::move(tool_schemas);
     context["documents"] = nullptr;
     context["add_generation_prompt"] = d.add_generation_prompt;
-    context["reasoning_effort"] = effort;
+    context["reasoning_effort"] =
+        (!quant_effort && !py::truthy(options.enable_thinking) && effort.is_null()) ? Json("none")
+                                                                                    : effort;
 
     if (d.normalize_content_parts) {
         for (Json& m : context["messages"]) {
@@ -814,7 +823,7 @@ RenderedPrompt ChatFormat::render(const Json& messages, const Json& tools, const
             prompt.prefill_ids =
                 thinking_off ? no_thinking_prefill() : std::vector<int32_t>{data_->think_open_id};
         }
-    } else if (!py::truthy(options.enable_thinking) && !options.force_tool_call) {
+    } else if (!py::truthy(options.enable_thinking) && !options.force_tool_call && !has_tools) {
         prompt.text += d.turn_open;
         prompt.text += d.text_channel;
         prompt.prefill_ids = no_thinking_prefill();
@@ -894,6 +903,7 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
     if (finished()) return;
     ++num_tokens_;
     const detail::FormatData& fmt = *fmt_;
+    if (think_tool_probe_ && probe_think_tool(tok, out)) return;
     if (fmt.stop_ids.contains(tok)) {
         end_body(out);
         saw_stop_token_ = true;
@@ -905,7 +915,14 @@ void StreamParser::feed(int32_t tok, std::vector<Delta>& out) {
                                       (kind_ == Kind::tool_xml && tok != fmt.tool_close_id && tok != fmt.tool_open_id);
             if (stay_literal) {
                 if (kind_ == Kind::thinking) ++reasoning_tokens_;
-                const std::string text = detok_push(tok);
+                std::string text = detok_push(tok);
+                if (kind_ == Kind::thinking && tok == fmt.tool_open_id && !tools_.empty()) {
+                    think_tool_tag_len_ = text.size();
+                    think_tool_hold_ = std::move(text);
+                    think_tool_tokens_ = 1;
+                    think_tool_probe_ = true;
+                    return;
+                }
                 if (!text.empty()) route(text, out);
                 return;
             }
@@ -948,8 +965,48 @@ std::vector<Delta> StreamParser::feed(int32_t tok) {
     return out;
 }
 
+bool StreamParser::probe_think_tool(int32_t tok, std::vector<Delta>& out) {
+    const detail::FormatData& fmt = *fmt_;
+    if (fmt.tokenizer.is_special(tok) || fmt.stop_ids.contains(tok) || fmt.content_kind.contains(tok)) {
+        release_think_tool(out);
+        return false;
+    }
+    ++reasoning_tokens_;
+    ++think_tool_tokens_;
+    think_tool_hold_ += detok_push(tok);
+    const std::string_view after = py_lstrip(std::string_view(think_tool_hold_).substr(think_tool_tag_len_));
+    if (after.size() < k_function_open.size()) {
+        if (!k_function_open.starts_with(after) || think_tool_tokens_ > k_think_tool_probe_tokens) {
+            release_think_tool(out);
+        }
+        return true;
+    }
+    if (!after.starts_with(k_function_open)) {
+        release_think_tool(out);
+        return true;
+    }
+    const std::string body = think_tool_hold_.substr(think_tool_tag_len_);
+    reasoning_tokens_ -= think_tool_tokens_;
+    think_tool_hold_.clear();
+    think_tool_tokens_ = 0;
+    think_tool_probe_ = false;
+    end_body(out);
+    begin_body(Kind::tool_xml);
+    route(body, out);
+    return true;
+}
+
+void StreamParser::release_think_tool(std::vector<Delta>& out) {
+    const std::string held = std::move(think_tool_hold_);
+    think_tool_hold_.clear();
+    think_tool_tokens_ = 0;
+    think_tool_probe_ = false;
+    if (!held.empty()) route(held, out);
+}
+
 void StreamParser::finish(std::vector<Delta>& out) {
     if (finish_reason_) return;
+    if (think_tool_probe_) release_think_tool(out);
     if (!(saw_stop_token_ || stopped_by_string_ || stopped_by_tool_limit_)) end_body(out);
     if (stopped_by_string_) {
         finish_reason_ = "stop";

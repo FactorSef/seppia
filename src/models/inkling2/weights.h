@@ -2,6 +2,7 @@
 
 #include "core/heap.h"
 #include "core/memory.h"
+#include "kernels/moe/moe.h"
 #include "models/inkling2/arch.h"
 #include "seppia/types.h"
 #include "seppia/weights.h"
@@ -11,6 +12,8 @@
 #include <cstdint>
 #include <filesystem>
 #include <memory>
+#include <span>
+#include <utility>
 
 namespace seppia::models::inkling2 {
 
@@ -48,6 +51,7 @@ struct Layer {
     const uint16_t* mlp1_gate_gain = nullptr;
 
     weights::Expert experts{};
+    kernels::moe::ExpertLora experts_lora{};
 };
 
 struct Weights {
@@ -65,7 +69,8 @@ struct Weights {
     cuda::MappedHost embed_host;
 };
 
-std::unique_ptr<Weights> load_weights(const std::filesystem::path& model_path,
-                                      const weights::Policy& policy, Stream stream);
+std::unique_ptr<Weights> load_weights(
+    const std::filesystem::path& model_path, const weights::Policy& policy, Stream stream,
+    std::span<const std::pair<std::filesystem::path, float>> loras = {});
 
 }

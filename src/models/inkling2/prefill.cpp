@@ -133,6 +133,15 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
         (w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::int8);
     const bool try_i8 = can_quant && !try_fp8 && (w.format == weights::DenseFormat::int8) &&
                         blas_ws_bytes >= (std::size_t{1} << 20);
+    auto need_i8_y_bytes = [&]() -> std::size_t {
+        int max_part_n_pad = 0;
+        for (int i = 0; i < nparts; ++i) {
+            max_part_n_pad =
+                std::max(max_part_n_pad, math::align_up(parts[i].end - parts[i].begin, 16));
+        }
+        return static_cast<std::size_t>(math::align_up(m, 16)) *
+               static_cast<std::size_t>(max_part_n_pad) * sizeof(int32_t);
+    };
 
     if (c.is_measuring()) {
         if (try_fp8) {
@@ -149,6 +158,8 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
             (void)c.alloc_ws(static_cast<std::size_t>(w_pad_rows) * w.cols);
             (void)c.alloc_ws(static_cast<std::size_t>(x_slots) * m_pad * w.cols);
             (void)c.alloc<float>(x_slots * m_pad, 1);
+            const std::size_t y_i32_bytes = need_i8_y_bytes();
+            if (y_i32_bytes > blas_ws_bytes) (void)c.alloc_ws(y_i32_bytes);
         }
         if (w.format != weights::DenseFormat::bf16) {
             auto sc = c.scope();
@@ -209,8 +220,11 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
         dense::quantize_act_int8(x_bf16, x_slots, m, m_pad, w.cols, x_i8, x_scales.data, c.stream);
         dense::unpack_int8_rows(w, w_i8, w_pad_rows, c.stream);
 
-        auto* y_i32 = static_cast<int32_t*>(blas_ws);
-        const std::size_t max_i32 = blas_ws_bytes / sizeof(int32_t);
+        const std::size_t need_y_bytes = need_i8_y_bytes();
+        nn::Workspace y_ws =
+            need_y_bytes > blas_ws_bytes ? c.alloc_ws(need_y_bytes) : nn::Workspace{};
+        auto* y_i32 =
+            static_cast<int32_t*>(need_y_bytes > blas_ws_bytes ? y_ws.data : blas_ws);
         const auto* w_scales = static_cast<const float*>(w.scales);
         bool ok = true;
         for (int i = 0; i < nparts && ok; ++i) {
@@ -221,32 +235,14 @@ void Inkling2Runtime::run_dense_prefill(nn::Ctx& c, const weights::Dense& w, con
                 ok = false;
                 break;
             }
-            const int cap_m = static_cast<int>(std::min<std::size_t>(
-                static_cast<std::size_t>(m_pad), max_i32 / static_cast<std::size_t>(n_pad)));
-            const int cap_m16 = (cap_m / 16) * 16;
-            if (cap_m16 <= 0) {
-                ok = false;
-                break;
-            }
-            int m_tile = cap_m16;
-            if (m_tile < m_pad) {
-                const int tiles = math::ceil_div(m_pad, cap_m16);
-                m_tile = std::min(cap_m16, math::align_up(math::ceil_div(m_pad, tiles), 128));
-            }
             const int8_t* x_slot = x_i8 + static_cast<std::size_t>(pt.input) * m_pad * w.cols;
             const float* xs_slot = x_scales.data + static_cast<std::size_t>(pt.input) * m_pad;
             const int8_t* w_part = w_i8 + static_cast<std::size_t>(pt.begin) * w.cols;
-            for (int t0 = 0; t0 < m && ok; t0 += m_tile) {
-                const int sub_m = std::min(m_tile, m - t0);
-                const int sub_m_pad = math::align_up(sub_m, 16);
-                ok = blas::int8_gemm(x_slot + static_cast<std::size_t>(t0) * w.cols, w.cols, w_part,
-                                     w.cols, y_i32, n_pad, sub_m_pad, n_pad, w.cols, nullptr, 0,
-                                     c.stream, p.prefill_gemm, cfg_.facts.sms);
-                if (ok) {
-                    dense::scale_i32_to_bf16(
-                        y_i32, n_pad, y_bf16 + static_cast<std::size_t>(t0) * ldy + pt.begin, ldy,
-                        xs_slot + t0, w_scales + pt.begin, sub_m, n, c.stream);
-                }
+            ok = blas::int8_gemm(x_slot, w.cols, w_part, w.cols, y_i32, n_pad, m_pad, n_pad, w.cols,
+                                 nullptr, 0, c.stream, p.prefill_gemm, cfg_.facts.sms);
+            if (ok) {
+                dense::scale_i32_to_bf16(y_i32, n_pad, y_bf16 + pt.begin, ldy, xs_slot,
+                                         w_scales + pt.begin, m, n, c.stream);
             }
         }
         if (ok) return;
@@ -608,6 +604,7 @@ void Inkling2Runtime::prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Laye
     }
     nn::MoE moe_layer{};
     moe_layer.experts = layer.experts;
+    moe_layer.lora = layer.experts_lora.empty() ? nullptr : &layer.experts_lora;
     moe_layer.router_w = reinterpret_cast<const __nv_bfloat16*>(layer.router_bf16);
     moe_layer.router_bias = layer.router_bias;
     moe_layer.facts = &cfg_.facts;
