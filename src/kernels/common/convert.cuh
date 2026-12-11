@@ -40,6 +40,18 @@ __device__ __forceinline__ uint32_t pack_bf16x2(float lo, float hi) {
     return *reinterpret_cast<const uint32_t*>(&b);
 }
 
+__device__ __forceinline__ __nv_bfloat162 fma_bf16x2(__nv_bfloat162 a, __nv_bfloat162 b,
+                                                    __nv_bfloat162 c) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const float2 af = __bfloat1622float2(a);
+    const float2 bf = __bfloat1622float2(b);
+    const float2 cf = __bfloat1622float2(c);
+    return __floats2bfloat162_rn(fmaf(af.x, bf.x, cf.x), fmaf(af.y, bf.y, cf.y));
+#else
+    return __hfma2(a, b, c);
+#endif
+}
+
 __device__ __forceinline__ void load_bf16x4(const uint16_t* p, float (&f)[4]) {
     const uint2 u = *reinterpret_cast<const uint2*>(p);
     f[0] = bf16_lo_to_f32(u.x);
@@ -112,11 +124,17 @@ __device__ __forceinline__ uint32_t f32x4_to_i8x4(float a, float b, float c, flo
 
 // Sign-magnitude INT8 bytes masked into BF16 subnormals (|q|*2^-133); FMA by 2^127 (+ -0.0) yields exact q*2^-6.
 __device__ __forceinline__ uint32_t i8_sm_lo_to_bf16x2(uint32_t word) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    const float lo = static_cast<float>(word & 0x7Fu) / k_int8_sm_unit;
+    const float hi = static_cast<float>((word >> 16) & 0x7Fu) / k_int8_sm_unit;
+    return pack_bf16x2(lo, hi) | (word & 0x80008000u);
+#else
     uint32_t r;
     asm("fma.rn.bf16x2 %0, %1, %2, %3;"
         : "=r"(r)
         : "r"(word & 0x807F807Fu), "r"(0x7F007F00u), "r"(0x80008000u));
     return r;
+#endif
 }
 
 __device__ __forceinline__ uint32_t i8_sm_hi_to_bf16x2(uint32_t word) {

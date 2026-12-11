@@ -1,9 +1,12 @@
 #include "kernels/dense/reduce.cuh"
 
+#include "core/perf.h"
+
 #include <cooperative_groups.h>
 #include <cuda_bf16.h>
 #include <cuda_runtime.h>
 
+#include <algorithm>
 #include <cstdint>
 
 namespace cg = cooperative_groups;
@@ -30,6 +33,7 @@ struct GateKernelArgs {
     float* out_f32;
     float* ws_down;
     float* ws_ss;
+    int gate0;
     uint32_t zero_opaque;
 };
 
@@ -43,7 +47,11 @@ struct GateCfg {
     static constexpr int k_rs = k_row + 16;
     static constexpr int k_slice = k_cpc * k_rs;
     static constexpr int k_smem = 2 * k_slice;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+    static constexpr int k_xmax = 1;
+#else
     static constexpr int k_xmax = 4;
+#endif
     static_assert(k_cpc <= k_nt && k_row % 16 == 0 && k_rpc == 4);
 };
 
@@ -65,7 +73,7 @@ __global__ void __launch_bounds__(GateCfg<Cl>::k_nt) gates_fused_kernel(GateKern
 #endif
 
     const int rank = static_cast<int>(blockIdx.x) % Cl;
-    const int g = static_cast<int>(blockIdx.x) / Cl;
+    const int g = a.gate0 + static_cast<int>(blockIdx.x) / Cl;
     const int t = static_cast<int>(threadIdx.x);
     const int warp = t >> 5;
     const int lane = t & 31;
@@ -390,8 +398,19 @@ void gates(const Gates& args, const gpu::Facts& facts, const gpu::Paths& paths, 
         detail::launch_gates_l2_fused(args, l2_b, use_pdl, stream);
         return;
     }
+    const int gate_batch = facts.cc() == 75 ? std::max(1, facts.sms / k_cl) : args.num_gates;
+    if (facts.cc() == 75 && args.m > 1) {
+        perf::state().note("turing_gate_tile", "single-token tiles fit shared memory");
+    }
+    if (gate_batch < args.num_gates) {
+        perf::state().note("gates_grid_split", "cooperative grid exceeds Turing resident block limit");
+    }
     dispatch_m(args.m, "dense::gates: m must be in 1..8", [&](auto mc) {
-        launch_gates_m<decltype(mc)::value>(args.num_gates, a, mode, use_pdl, stream);
+        for (int gate0 = 0; gate0 < args.num_gates; gate0 += gate_batch) {
+            a.gate0 = gate0;
+            launch_gates_m<decltype(mc)::value>(std::min(gate_batch, args.num_gates - gate0), a,
+                                               mode, use_pdl, stream);
+        }
     });
 }
 

@@ -107,6 +107,9 @@ class LiveEngine final : public Engine {
         cfg.model = models::detect_model(cfg.model_path).config;
         edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
+        if (facts.cc() == 75) {
+            perf::state().note("turing_kernels", "synchronous shared copies and FP32 BF16 accumulation");
+        }
 
         const draft::SharedWeights shared_weights = runtime_->shared_drafter_weights();
         draft::Settings draft_settings = resolved.options.drafter;

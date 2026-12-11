@@ -1,5 +1,7 @@
 #include "kernels/attn/gqa_common.cuh"
 
+#include "core/perf.h"
+
 #include <algorithm>
 #include <cmath>
 #include <cstddef>
@@ -22,6 +24,11 @@ constexpr int k_tc_tile = 16;
 constexpr int k_dm_nw = 8;
 constexpr int k_dm_nt = k_dm_nw * 32;
 constexpr int k_dm_tile = 16;
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ == 750
+constexpr int k_dm_min_blocks = 1;
+#else
+constexpr int k_dm_min_blocks = 2;
+#endif
 constexpr int k_direct_short_cutoff = 256;
 
 __device__ __forceinline__ bool tree_tok_visible(int tok, int64_t p0, int mi,
@@ -1412,7 +1419,7 @@ gqa_decode_tc_split_fp8_coop_kernel(const uint16_t* __restrict__ q, const void* 
 }
 
 template <class Tag>
-__global__ void __launch_bounds__(k_dm_nt, 2)
+__global__ void __launch_bounds__(k_dm_nt, k_dm_min_blocks)
 gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate,
                              int gate_head_stride, int gate_row_stride,
                              const void* __restrict__ k_cache, const void* __restrict__ v_cache,
@@ -1660,7 +1667,7 @@ gqa_decode_tc_dense_m_kernel(const uint16_t* __restrict__ q, const uint16_t* __r
     }
 }
 
-template <class Tag>
+template <class Tag, int LutMode>
 __global__ void __launch_bounds__(k_gqa_nt, Tag::k_is_seal ? 1 : 2)
 gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ gate,
                   int gate_head_stride, int gate_row_stride, const void* __restrict__ k_cache,
@@ -1672,7 +1679,8 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
                   int top_blocks, int compress_ratio, int budget_tokens, float scale_log2e,
                   const uint8_t* __restrict__ tree_attn_mask, float* __restrict__ partials,
                   uint16_t* __restrict__ out) {
-    using S = GqaSmem<Tag::k_is_seal>;
+    using S = GqaSmem<false>;
+    constexpr int k_lut_bytes = Tag::k_is_seal ? seal_lut_bytes<LutMode>() : 0;
     extern __shared__ __align__(16) char smc[];
 
     const int tid = static_cast<int>(threadIdx.x);
@@ -1690,10 +1698,11 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
     const int hq = g * gqa + q_local;
 
     auto* const s_lut = reinterpret_cast<uint16_t*>(smc + S::k_lut_off);
-    auto* const s_k = reinterpret_cast<float*>(smc + S::k_k_off);
-    auto* const s_v = reinterpret_cast<float*>(smc + S::k_v_off);
-    auto* const s_scores = reinterpret_cast<float*>(smc + S::k_scores_off);
-    auto* const s_toks = reinterpret_cast<int32_t*>(smc + S::k_toks_off);
+    auto* const s_data = smc + k_lut_bytes;
+    auto* const s_k = reinterpret_cast<float*>(s_data + S::k_k_off);
+    auto* const s_v = reinterpret_cast<float*>(s_data + S::k_v_off);
+    auto* const s_scores = reinterpret_cast<float*>(s_data + S::k_scores_off);
+    auto* const s_toks = reinterpret_cast<int32_t*>(s_data + S::k_toks_off);
 
     const int64_t p0 = pos_dev != nullptr ? *pos_dev : pos0_val;
     const int ctx_len = static_cast<int>(p0 + mi + 1);
@@ -1726,7 +1735,7 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
 
     if constexpr (Tag::k_is_seal) {
         if (boundary > k_seal_sink) {
-            fill_seal_lut<1>(s_lut, tid, k_gqa_nt);
+            fill_seal_lut<LutMode>(s_lut, tid, k_gqa_nt);
             __syncthreads();
         }
     }
@@ -1793,9 +1802,9 @@ gqa_decode_kernel(const uint16_t* __restrict__ q, const uint16_t* __restrict__ g
 
         if (n_tile > 0) {
             if (warp < n_tile) {
-                load_gqa_kv_token<Tag>(k_cache, v_cache, aux_cache, k_sink, v_sink, k_win, v_win,
-                                       kv_heads, g, s_toks[warp], boundary, s_lut, lane,
-                                       s_k + warp * k_gqa_d, s_v + warp * k_gqa_d);
+                load_gqa_kv_token<Tag, LutMode>(k_cache, v_cache, aux_cache, k_sink, v_sink, k_win,
+                                               v_win, kv_heads, g, s_toks[warp], boundary, s_lut, lane,
+                                               s_k + warp * k_gqa_d, s_v + warp * k_gqa_d);
             }
             __syncthreads();
 
@@ -2014,6 +2023,43 @@ void run_gqa_seal_step(const GqaSealStep& args, cudaStream_t stream) {
     }
 }
 
+bool needs_compact_seal_lut() {
+    int device = 0;
+    CUDA_CHECK(cudaGetDevice(&device));
+    thread_local int limits[k_max_cuda_devices] = {};
+    const bool can_cache = device >= 0 && device < k_max_cuda_devices;
+    int bytes = can_cache ? limits[device] : 0;
+    if (bytes == 0) {
+        CUDA_CHECK(cudaDeviceGetAttribute(&bytes, cudaDevAttrMaxSharedMemoryPerBlockOptin, device));
+        if (can_cache) limits[device] = bytes;
+        if (bytes < GqaSmem<true>::k_bytes) {
+            perf::state().note("gqa_compact_seal_lut", "full SealKV lookup table exceeds shared memory");
+        }
+    }
+    return bytes < GqaSmem<true>::k_bytes;
+}
+
+template <class Tag, int LutMode>
+void run_gqa_scalar(const GqaDecode& args, int splits, int gate_hs, int gate_rs, float scale_log2e,
+                    cudaStream_t stream) {
+    constexpr int k_lut_bytes = Tag::k_is_seal ? seal_lut_bytes<LutMode>() : 0;
+    constexpr std::size_t k_smem = GqaSmem<false>::k_bytes + k_lut_bytes;
+    if constexpr (Tag::k_is_seal) {
+        set_dynamic_smem_once(gqa_decode_kernel<Tag, LutMode>, k_smem, true);
+    }
+    const int scalar_q_groups = (args.shape.gqa() + k_gqa_nw - 1) / k_gqa_nw;
+    const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(args.shape.kv_heads),
+                    static_cast<unsigned>(args.m * scalar_q_groups));
+    gqa_decode_kernel<Tag, LutMode><<<grid, k_gqa_nt, k_smem, stream>>>(
+        static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
+        gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
+        args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
+        args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio,
+        args.budget_tokens, scale_log2e, args.tree_attn_mask,
+        static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
+    CUDA_CHECK(cudaGetLastError());
+}
+
 template <class Tag>
 void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m, bool use_tc_split,
                     int gate_hs, int gate_rs, float scale_log2e, cudaStream_t stream) {
@@ -2069,21 +2115,14 @@ void run_gqa_decode(const GqaDecode& args, int splits, bool use_tc_dense_m, bool
             CUDA_CHECK(cudaGetLastError());
         }
     } else {
-        constexpr std::size_t k_smem = static_cast<std::size_t>(GqaSmem<Tag::k_is_seal>::k_bytes);
         if constexpr (Tag::k_is_seal) {
-            set_dynamic_smem_once(gqa_decode_kernel<Tag>, k_smem, true);
+            dispatch_bool(needs_compact_seal_lut(), [&](auto compact) {
+                constexpr int k_lut_mode = decltype(compact)::value ? 0 : 1;
+                run_gqa_scalar<Tag, k_lut_mode>(args, splits, gate_hs, gate_rs, scale_log2e, stream);
+            });
+        } else {
+            run_gqa_scalar<Tag, 0>(args, splits, gate_hs, gate_rs, scale_log2e, stream);
         }
-        const int scalar_q_groups = (gqa + k_gqa_nw - 1) / k_gqa_nw;
-        const dim3 grid(static_cast<unsigned>(splits), static_cast<unsigned>(args.shape.kv_heads),
-                        static_cast<unsigned>(args.m * scalar_q_groups));
-        gqa_decode_kernel<Tag><<<grid, k_gqa_nt, k_smem, stream>>>(
-            static_cast<const uint16_t*>(args.q), static_cast<const uint16_t*>(args.gate), gate_hs,
-            gate_rs, args.k_cache, args.v_cache, args.aux_cache, args.k_sink, args.v_sink,
-            args.k_win, args.v_win, args.shape.q_heads, args.shape.kv_heads, args.m, splits,
-            args.pos0, args.pos_dev, args.selected_blocks, args.top_blocks, args.compress_ratio,
-            args.budget_tokens, scale_log2e, args.tree_attn_mask,
-            static_cast<float*>(args.scratch), static_cast<uint16_t*>(args.out));
-        CUDA_CHECK(cudaGetLastError());
     }
 
     if (splits > 1) {
