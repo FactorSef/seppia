@@ -253,6 +253,7 @@ struct State {
     std::size_t ckpt_bytes = 0;
 
     cuda::Arena fixed_io_arena;
+    const float* unit_inject = nullptr;
     int32_t* dev_tokens = nullptr;
     int64_t* dev_pos = nullptr;
     int32_t* dev_ple_prev = nullptr;
@@ -391,7 +392,9 @@ class Qwen4Runtime final : public ModelRuntime {
         return weights_->resolved_policy;
     }
     uint64_t model_hash() const noexcept override { return weights_->hash; }
-    std::string_view family_name() const noexcept override { return "qwen4"; }
+    std::string_view family_name() const noexcept override {
+        return is_qwen35moe() ? "qwen35moe" : "qwen4";
+    }
     int vocab_size() const noexcept override { return model_.vocab_size; }
     int max_ctx_tokens() const noexcept override { return state_->max_ctx; }
     kv::Format kv_format() const noexcept override { return state_->kv_fmt; }
@@ -504,9 +507,11 @@ class Qwen4Runtime final : public ModelRuntime {
                             std::span<const int32_t> prev_tokens);
     void stage_embed_if_host(std::span<const int32_t> tokens);
 
+    bool is_qwen35moe() const noexcept { return cfg_.family == ArchFamily::qwen35moe; }
+
     nn::Tensor<__nv_bfloat16> run_hc_mix(nn::Ctx& c, const HcWeights& hc,
                                          nn::Tensor<const __nv_bfloat16> hc_state,
-                                         nn::Tensor<const __nv_bfloat16> pre_normed,
+                                         nn::Tensor<__nv_bfloat16> pre_normed,
                                          float* inject_out, bool xn_q8_ready, bool emit_x_q8,
                                          uint16_t* taps, int num_taps, int tap_slot,
                                          bool& x_q8_ready) const;

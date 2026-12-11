@@ -39,6 +39,8 @@ void test_classify_arch() {
                    models::ArchFamily::inkling2);
     SEPPIA_TEST_EQ(models::classify_arch("qwen3"), models::ArchFamily::qwen3);
     SEPPIA_TEST_EQ(models::classify_arch("Qwen3MoeForCausalLM"), models::ArchFamily::qwen3);
+    SEPPIA_TEST_EQ(models::classify_arch("QWEN35MOE"), models::ArchFamily::qwen35moe);
+    SEPPIA_TEST_EQ(models::classify_arch("qwen4exp"), models::ArchFamily::qwen4);
     SEPPIA_TEST_EQ(models::classify_arch("llama"), models::ArchFamily::llama);
     SEPPIA_TEST_EQ(models::classify_arch("gemma3"), models::ArchFamily::gemma);
     SEPPIA_TEST_EQ(models::classify_arch("deepseek_v3"), models::ArchFamily::deepseek);
@@ -106,6 +108,38 @@ void test_detect_gguf() {
     SEPPIA_TEST_EQ(q3.config.kv_heads, 8);
     SEPPIA_TEST_EQ(q3.config.head_dim, 128);
     SEPPIA_TEST_EQ(q3.config.inter_size, 6144);
+
+    const auto q35_path = tmp / "qwen35_test.gguf";
+    test::GgufWriter q35;
+    q35.header(0, 17);
+    q35.kv_str("general.architecture", "qwen35moe");
+    q35.kv_u32("qwen35moe.block_count", 41);
+    q35.kv_u32("qwen35moe.nextn_predict_layers", 1);
+    q35.kv_u32("qwen35moe.embedding_length", 2048);
+    q35.kv_u32("qwen35moe.attention.head_count", 16);
+    q35.kv_u32("qwen35moe.attention.head_count_kv", 2);
+    q35.kv_u32("qwen35moe.attention.key_length", 256);
+    q35.kv_u32("qwen35moe.rope.dimension_count", 64);
+    q35.kv_u32("qwen35moe.full_attention_interval", 4);
+    q35.kv_u32("qwen35moe.expert_count", 256);
+    q35.kv_u32("qwen35moe.expert_used_count", 8);
+    q35.kv_u32("qwen35moe.expert_shared_feed_forward_length", 512);
+    q35.kv_u32("qwen35moe.ssm.group_count", 16);
+    q35.kv_u32("qwen35moe.ssm.time_step_rank", 32);
+    q35.kv_u32("qwen35moe.ssm.state_size", 128);
+    q35.kv_u32("qwen35moe.ssm.conv_kernel", 4);
+    q35.kv_u32("qwen35moe.ssm.inner_size", 4096);
+    q35.pad_to(32);
+    q35.write_to(q35_path);
+    const auto q35_model = models::detect_model(q35_path);
+    SEPPIA_TEST_EQ(q35_model.family, models::ArchFamily::qwen35moe);
+    SEPPIA_TEST_EQ(q35_model.config.num_layers, 40);
+    SEPPIA_TEST_EQ(q35_model.config.full_visits, 10);
+    SEPPIA_TEST_EQ(q35_model.config.hc_count, 1);
+    SEPPIA_TEST_EQ(q35_model.config.indexer_q_heads, 0);
+    SEPPIA_TEST_EQ(q35_model.config.gdn_v_heads, 32);
+    SEPPIA_TEST_EQ(q35_model.config.shared_inter_size, 512);
+    SEPPIA_TEST_EQ(q35_model.config.rotary_dim, 64);
 
     const auto ink_path = tmp / "inkling_test.gguf";
     write_synthetic_gguf(ink_path, "inkling2_loop");

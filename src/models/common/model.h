@@ -32,6 +32,7 @@ enum class ArchFamily : uint8_t {
     llama,
     gemma,
     deepseek,
+    qwen35moe,
 };
 
 inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_view, ArchFamily>>({
@@ -42,6 +43,7 @@ inline constexpr auto k_arch_family_names = std::to_array<std::pair<std::string_
     {"llama", ArchFamily::llama},
     {"gemma", ArchFamily::gemma},
     {"deepseek", ArchFamily::deepseek},
+    {"qwen35moe", ArchFamily::qwen35moe},
 });
 
 constexpr std::string_view name_of(ArchFamily family) noexcept {
@@ -56,6 +58,7 @@ struct DetectedModel {
 
 struct RuntimeConfig {
     std::filesystem::path model_path;
+    ArchFamily family = ArchFamily::unknown;
     std::optional<std::filesystem::path> vision_path;
     std::optional<std::filesystem::path> ple_path;
     std::vector<std::pair<std::filesystem::path, float>> loras;

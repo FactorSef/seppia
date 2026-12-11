@@ -1920,7 +1920,8 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
             : 0;
     auto kv_est_bytes = [&](int ctx_tokens) noexcept {
         return kv::total_bytes(kv_fmt, ctx_tokens, model) + kv::fixed_bytes(kv_fmt, model) +
-               qsa_index_bytes(ctx_tokens, model) + ckpt_win_est;
+               (cfg.family == ArchFamily::qwen35moe ? 0 : qsa_index_bytes(ctx_tokens, model)) +
+               ckpt_win_est;
     };
     const bool kv_grow_active = cfg.kv_grow && cfg.profile.ctx.tokens > k_kv_grow_init_tokens;
     const int ctx_est = (kv_grow_active || cfg.profile.ctx.mode != gpu::CtxMode::fixed)
@@ -2129,6 +2130,8 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         dense_fmt = weights::DenseFormat::int8;
     }
     Loader ld(bundle, uploader, w->heap, stream, dense_fmt, cfg.profile.precision.exl3_dense);
+    const bool is_qwen35moe = cfg.family == ArchFamily::qwen35moe;
+    SEPPIA_CHECK(!is_qwen35moe || ld.is_gguf(), "qwen35moe: expected a GGUF checkpoint");
 
     const int hidden = model.hidden;
     const int vocab = model.vocab_size;
@@ -2295,8 +2298,12 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     const std::optional<weights::DenseFormat> hc_head_fmt =
         is_exl3_ckpt ? std::optional<weights::DenseFormat>(weights::DenseFormat::bf16)
                      : std::nullopt;
-    w->hc_head = load_hc(ld, "output_hc", ld.hf_prefix() + "hyper_connection_mixer.", hc_count,
-                         hidden, hc_lowrank, false, hc_head_fmt);
+    if (is_qwen35moe) {
+        w->hc_head.norm = ld.norm_f32("output_norm.weight", hidden, false);
+    } else {
+        w->hc_head = load_hc(ld, "output_hc", ld.hf_prefix() + "hyper_connection_mixer.", hc_count,
+                             hidden, hc_lowrank, false, hc_head_fmt);
+    }
     const bool allow_head_s8tc =
         ld.is_gguf() && bundle.contains(head_name) &&
         bundle.require(head_name).storage == weights::Storage::q6_k;
@@ -2340,10 +2347,15 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         const std::string gp = "blk." + std::to_string(il) + ".";
         const std::string hp = ld.hf_prefix() + "layers." + std::to_string(il) + ".";
 
-        lw.hc_attn = load_hc(ld, gp + "hc_attn", hp + "attn_hyper_connection.", hc_count, hidden,
-                             hc_lowrank, true);
-        lw.hc_mlp = load_hc(ld, gp + "hc_ffn", hp + "mlp_hyper_connection.", hc_count, hidden,
-                            hc_lowrank, true);
+        if (is_qwen35moe) {
+            lw.hc_attn.norm = ld.norm_f32(gp + "attn_norm.weight", hidden, false);
+            lw.hc_mlp.norm = ld.norm_f32(gp + "post_attention_norm.weight", hidden, false);
+        } else {
+            lw.hc_attn = load_hc(ld, gp + "hc_attn", hp + "attn_hyper_connection.", hc_count,
+                                 hidden, hc_lowrank, true);
+            lw.hc_mlp = load_hc(ld, gp + "hc_ffn", hp + "mlp_hyper_connection.", hc_count, hidden,
+                                hc_lowrank, true);
+        }
 
         if (lw.full_attn) {
             if (ld.is_gguf()) {
@@ -2363,11 +2375,13 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                 lw.qsa.o = ld.dense(gp + "attn_output.weight", hidden, q_heads * head_dim);
                 lw.qsa.q_norm = ld.norm_f32(gp + "attn_q_norm.weight", head_dim, false);
                 lw.qsa.k_norm = ld.norm_f32(gp + "attn_k_norm.weight", head_dim, false);
-                lw.qsa.idx_q = ld.dense(gp + "indexer.q_proj.weight", idx_q_heads * idx_hd, hidden);
-                lw.qsa.idx_k =
-                    ld.dense(gp + "indexer.k_proj.weight", idx_kv_heads * idx_hd, hidden);
-                lw.qsa.idx_q_norm = ld.norm_f32(gp + "indexer.q_norm.weight", idx_hd, false);
-                lw.qsa.idx_k_norm = ld.norm_f32(gp + "indexer.k_norm.weight", idx_hd, false);
+                if (!is_qwen35moe) {
+                    lw.qsa.idx_q = ld.dense(gp + "indexer.q_proj.weight", idx_q_heads * idx_hd, hidden);
+                    lw.qsa.idx_k =
+                        ld.dense(gp + "indexer.k_proj.weight", idx_kv_heads * idx_hd, hidden);
+                    lw.qsa.idx_q_norm = ld.norm_f32(gp + "indexer.q_norm.weight", idx_hd, false);
+                    lw.qsa.idx_k_norm = ld.norm_f32(gp + "indexer.k_norm.weight", idx_hd, false);
+                }
             } else {
                 const std::string ap = hp + "self_attn.";
                 const int q_rows = q_heads * head_dim * 2;
@@ -2399,7 +2413,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
             w->resolved_policy.wo[static_cast<std::size_t>(il)] = lw.qsa.o.format;
         } else {
             if (ld.is_gguf()) {
-                if (bundle.contains(gp + "attn_qkv_gate.weight")) {
+                if (!is_qwen35moe && bundle.contains(gp + "attn_qkv_gate.weight")) {
                     lw.gdn.qkv_z =
                         ld.dense(gp + "attn_qkv_gate.weight", gdn_qkv_dim + gdn_val_dim, hidden);
                 } else {
@@ -2678,12 +2692,12 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         }
     }
 
-    if (ld.is_gguf()) {
+    if (ld.is_gguf() && !is_qwen35moe) {
         const std::string mtp_pfx = "blk." + std::to_string(model.num_layers) + ".";
         w->has_mtp_tensors = bundle.contains(mtp_pfx + "nextn.eh_proj.weight") &&
                              bundle.contains(mtp_pfx + "nextn.enorm.weight") &&
                              bundle.contains(mtp_pfx + "nextn.hnorm.weight");
-    } else {
+    } else if (!ld.is_gguf()) {
         w->has_mtp_tensors = bundle.contains("mtp.fc_embedding.weight") &&
                              bundle.contains("mtp.fc_hidden.weight") &&
                              bundle.contains("mtp.layers.0.self_attn.q_proj.weight");

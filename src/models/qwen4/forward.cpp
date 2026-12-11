@@ -14,6 +14,7 @@
 #include "kernels/norm/norm.h"
 #include "models/common/weight_helpers.h"
 #include "nn/moe.h"
+#include "nn/norm.h"
 #include "kernels/rope/rope.h"
 #include "models/common/suffix.h"
 #include "models/qwen4/kernels.h"
@@ -551,7 +552,7 @@ void Qwen4Runtime::stage_embed_if_host(std::span<const int32_t> tokens) {
 
 nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& hc,
                                                    nn::Tensor<const __nv_bfloat16> hc_state,
-                                                   nn::Tensor<const __nv_bfloat16> pre_normed,
+                                                   nn::Tensor<__nv_bfloat16> pre_normed,
                                                    float* inject_out, bool xn_q8_ready,
                                                    bool emit_x_q8, uint16_t* taps, int num_taps,
                                                    int tap_slot, bool& x_q8_ready) const {
@@ -561,6 +562,11 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_hc_mix(nn::Ctx& c, const HcWeights& 
     const int hc_lowrank = model_.hc_lowrank > 0 ? model_.hc_lowrank : k_hc_lowrank;
     const int hc_dim = hc_count * hidden;
     x_q8_ready = false;
+    if (is_qwen35moe()) {
+        return pre_normed.rows > 0
+                   ? pre_normed
+                   : nn::RmsNorm<__nv_bfloat16, float>{hc.norm, model_.rms_norm_eps}(c, hc_state);
+    }
 
     auto mixed = c.alloc<__nv_bfloat16>(tokens, hidden);
     auto tmp = c.scope();
@@ -802,7 +808,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
                          lw.gdn.qkv_z.format == weights::DenseFormat::q6_k);
     const cudaStream_t gdn_main_stream = c.stream;
     const __nv_bfloat16* qkv_in = nullptr;
-    const __nv_bfloat16* z_in = nullptr;
+    __nv_bfloat16* z_in = nullptr;
     int qkv_stride = qkv_dim;
     int z_stride = val_dim;
     nn::Tensor<__nv_bfloat16> ba{};
@@ -902,7 +908,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
             const __nv_bfloat16* const a_ptr = merged_ba ? (ba.data + shape.v_heads) : a.data;
             const __nv_bfloat16* const b_ptr = merged_ba ? ba.data : b.data;
             const int ba_stride = merged_ba ? (2 * shape.v_heads) : shape.v_heads;
-            const bool want_q8 = kernels::dense::can_prepare_q8_1(lw.gdn.out, tokens);
+            const bool want_q8 =
+                !is_qwen35moe() && kernels::dense::can_prepare_q8_1(lw.gdn.out, tokens);
             if (use_deferred) {
                 const kernels::dense::Q8Scratch q8 =
                     want_q8 ? kernels::dense::q8_1_scratch() : kernels::dense::Q8Scratch{};
@@ -953,7 +960,11 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
 
     if (!c.is_measuring() && !norm_done) {
         const bool use_strided_z = merged_qkvz && tokens > 1;
-        if (!is_prefill && kernels::dense::can_prepare_q8_1(lw.gdn.out, tokens)) {
+        if (is_qwen35moe()) {
+            kernels::norm::rms_norm(core_out.data, lw.gdn.norm_w, tokens * shape.v_heads,
+                                    shape.head_dim, shape.rms_eps, core_out.data, c.stream);
+            kernels::norm::swiglu_split(z_in, core_out.data, z_in, core_out.numel(), c.stream);
+        } else if (!is_prefill && kernels::dense::can_prepare_q8_1(lw.gdn.out, tokens)) {
             const kernels::dense::Q8Scratch q8 = kernels::dense::q8_1_scratch();
             out_q8 = use_strided_z
                          ? kernels::gdn::rms_norm_gated_sigmoid_strided_q8(
@@ -973,7 +984,9 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_gdn_layer(nn::Ctx& c, const LayerWei
                                                  shape.rms_eps, core_out.data, c.stream);
         }
     }
-    run_linear_bf16_prepared(c, lw.gdn.out, core_out, out, out_q8);
+    const nn::Tensor<const __nv_bfloat16> gated{
+        is_qwen35moe() ? z_in : core_out.data, tokens, val_dim};
+    run_linear_bf16_prepared(c, lw.gdn.out, gated, out, out_q8);
     return out;
 }
 
@@ -997,7 +1010,8 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
     const int idx_ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
     const int idx_budget = model_.indexer_budget > 0 ? model_.indexer_budget : k_idx_budget;
-    const int top_blocks = idx_budget / idx_ratio;
+    const bool indexed = !is_qwen35moe();
+    const int top_blocks = indexed ? idx_budget / idx_ratio : 0;
 
     const kernels::attn::GqaShape shape{
         .q_heads = q_heads,
@@ -1011,7 +1025,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
     const bool use_sparse =
         top_blocks > 0 && ((is_prefill && pos_dev == nullptr) ? ((pos0 + tokens) > idx_budget)
                                                               : sparse_qsa);
-    const bool need_idx_q = use_sparse || c.is_measuring();
+    const bool need_idx_q = indexed && (use_sparse || c.is_measuring());
     const bool q8_x =
         x_q8_ready ||
         prepare_shared_x(c, x,
@@ -1019,7 +1033,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
                           lw.qsa.qkv.data ? nullptr : &lw.qsa.k,
                           lw.qsa.qkv.data ? nullptr : &lw.qsa.v,
                           lw.qsa.idx_qk.data ? &lw.qsa.idx_qk : (need_idx_q ? &lw.qsa.idx_q : nullptr),
-                          lw.qsa.idx_qk.data ? nullptr : &lw.qsa.idx_k});
+                          !indexed || lw.qsa.idx_qk.data ? nullptr : &lw.qsa.idx_k});
 
     const QuantAct qx_qsa =
         is_prefill
@@ -1029,7 +1043,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
                                    lw.qsa.qkv.data ? nullptr : &lw.qsa.v,
                                    lw.qsa.idx_qk.data ? &lw.qsa.idx_qk
                                                       : (need_idx_q ? &lw.qsa.idx_q : nullptr),
-                                   lw.qsa.idx_qk.data ? nullptr : &lw.qsa.idx_k})
+                                   !indexed || lw.qsa.idx_qk.data ? nullptr : &lw.qsa.idx_k})
             : QuantAct{};
 
     const int qg_dim = q_heads * head_dim * 2;
@@ -1040,7 +1054,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
     const int idx_k_dim = idx_kv_heads * idx_hd;
     const bool merged_idx_qk = (lw.qsa.idx_qk.data != nullptr);
     const bool fork_idx =
-        !is_prefill && !c.is_measuring() && state_->aux_stream && merged_qkv &&
+        indexed && !is_prefill && !c.is_measuring() && state_->aux_stream && merged_qkv &&
         (kernels::dense::supports_gemv(lw.qsa.qkv, tokens) ||
          kernels::dense::can_prepare_q8_1(lw.qsa.qkv, tokens)) &&
         lw.qsa.qkv.format != weights::DenseFormat::exl3 && lw.qsa.qkv.rows > 2048 &&
@@ -1108,7 +1122,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
                                                             idx_k_dim}
                                 : c.alloc<__nv_bfloat16>(tokens, idx_k_dim);
         }
-    } else {
+    } else if (indexed) {
         if (need_idx_q) {
             q_idx = run_linear_bf16_prepared(c, lw.qsa.idx_q, x, q8_x, &qx_qsa);
             idx_src_ptr = q_idx.data;
@@ -1226,7 +1240,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         pk.v_win = state_->kv_v_win[full_idx];
         pk.shape = shape;
 
-        if (stash_k_idx) {
+        if (!indexed || stash_k_idx) {
             kernels::attn::gqa_pack_kv(pk, c.stream);
         } else {
             kernels::attn::QsaIndexAppend app{};
@@ -1255,7 +1269,7 @@ nn::Tensor<__nv_bfloat16> Qwen4Runtime::run_qsa_layer(nn::Ctx& c, const LayerWei
         nn::Tensor<int32_t> sel_blocks{};
         nn::Tensor<int32_t> sel_counts{};
         nn::Workspace sel_ws{};
-        if (use_sparse || c.is_measuring()) {
+        if (indexed && (use_sparse || c.is_measuring())) {
             sel_blocks = c.alloc<int32_t>(tokens, top_blocks);
             sel_counts = c.alloc<int32_t>(tokens, 1);
             sel_ws = c.alloc_ws(
@@ -1607,7 +1621,8 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
 
     {
         auto sc = c.scope();
-        auto inj = c.alloc<float>(tokens, hc_count);
+        auto inj = is_qwen35moe() ? nn::Tensor<float>{} : c.alloc<float>(tokens, hc_count);
+        const float* inject_w = is_qwen35moe() ? state_->unit_inject : inj.data;
         const bool want_attn_q8 =
             !is_prefill &&
             (lw.full_attn
@@ -1622,8 +1637,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
                                     lw.gdn.ba.data ? &lw.gdn.ba : &lw.gdn.b}));
         bool x_q8_ready = false;
         auto x = run_hc_mix(c, lw.hc_attn, hc_state,
-                            hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
-                                          : nn::Tensor<const __nv_bfloat16>{},
+                            hc_norm_valid ? hc_norm : nn::Tensor<__nv_bfloat16>{},
                             inj.data, hc_q8_valid, want_attn_q8, attn_taps, num_taps_, prev_slot,
                             x_q8_ready);
         auto attn_out =
@@ -1638,7 +1652,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
             const kernels::dense::Q8Scratch q8 =
                 emit_mlp_q8 ? kernels::dense::q8_1_scratch() : kernels::dense::Q8Scratch{};
             hc_q8_valid = kernels_q4::hc_post_combine(
-                hc_state.data, nullptr, attn_out.data, nullptr, nullptr, inj.data, lw.hc_mlp.norm,
+                hc_state.data, nullptr, attn_out.data, nullptr, nullptr, inject_w, lw.hc_mlp.norm,
                 hc_norm.data, tokens, hidden, hc_count, model_.rms_norm_eps, c.stream,
                 emit_mlp_q8 ? q8.qs : nullptr, emit_mlp_q8 ? q8.ds : nullptr);
         }
@@ -1647,7 +1661,8 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
 
     {
         auto sc = c.scope();
-        auto inj = c.alloc<float>(tokens, hc_count);
+        auto inj = is_qwen35moe() ? nn::Tensor<float>{} : c.alloc<float>(tokens, hc_count);
+        const float* inject_w = is_qwen35moe() ? state_->unit_inject : inj.data;
         const bool want_mlp_q8 =
             !is_prefill && any_dp4a_weight(tokens, {&lw.moe.shared_gate, &lw.moe.shared_up});
         bool x_q8_ready = false;
@@ -1656,7 +1671,7 @@ void Qwen4Runtime::run_layer(nn::Ctx& c, int layer_idx, nn::Tensor<__nv_bfloat16
         bool next_q8 = false;
         const edit::Visit mlp_edit = edit_plan_.mlp_at(layer_idx);
         const float* const cvec_dir = mlp_edit.has_steer() ? mlp_edit.steer_vec : nullptr;
-        run_moe_and_combine(c, lw, x, x_q8_ready, hc_state, inj.data, next_norm_w,
+        run_moe_and_combine(c, lw, x, x_q8_ready, hc_state, inject_w, next_norm_w,
                             next_norm_w ? hc_norm : nn::Tensor<__nv_bfloat16>{}, want_next_hc_q8,
                             next_q8, is_prefill, cvec_dir);
         hc_norm_valid = (next_norm_w != nullptr);
@@ -1744,8 +1759,7 @@ void Qwen4Runtime::emit_decode_full(nn::Ctx& c, int m, bool deferred_commit, boo
     uint16_t* const head_taps = (last_slot >= 0) ? state_->dev_taps : nullptr;
     bool dummy_q8 = false;
     auto final_h = run_hc_mix(c, weights_->hc_head, hc_state,
-                              hc_norm_valid ? nn::Tensor<const __nv_bfloat16>(hc_norm)
-                                            : nn::Tensor<const __nv_bfloat16>{},
+                              hc_norm_valid ? hc_norm : nn::Tensor<__nv_bfloat16>{},
                               nullptr, hc_q8_valid, false, head_taps, num_taps_, last_slot,
                               dummy_q8);
     if (head_mode == HeadMode::pruned_argmax && state_->pruned_unembed.ready) {
@@ -1809,7 +1823,8 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
     const int idx_budget = model_.indexer_budget > 0 ? model_.indexer_budget : k_idx_budget;
     const int idx_ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-    const bool sparse_qsa = (state_->cur_pos + m) > idx_budget && (idx_budget / idx_ratio) > 0;
+    const bool sparse_qsa = !is_qwen35moe() && (state_->cur_pos + m) > idx_budget &&
+                            (idx_budget / idx_ratio) > 0;
 
     if (use_graph) {
         const GraphKey key{m, record_snapshots, sparse_qsa, head_mode,

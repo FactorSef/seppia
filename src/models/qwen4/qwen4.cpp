@@ -37,14 +37,21 @@ struct KvLayoutBytes {
     std::size_t pool = 0;
 };
 
-KvLayoutBytes kv_layout_bytes(kv::Format fmt, int tokens, const ModelConfig& model) noexcept {
+KvLayoutBytes kv_layout_bytes(kv::Format fmt, int tokens, const ModelConfig& model,
+                              bool indexed) noexcept {
     const int ratio =
         model.indexer_compress_ratio > 0 ? model.indexer_compress_ratio : k_idx_compress;
     const int idx_hd = model.indexer_head_dim > 0 ? model.indexer_head_dim : k_idx_head_dim;
     return {kv::k_bytes(fmt, tokens, model), kv::v_bytes(fmt, tokens, model),
             kv::aux_bytes(fmt, tokens, model),
-            static_cast<std::size_t>(math::ceil_div(tokens, ratio)) *
-                static_cast<std::size_t>(idx_hd)};
+            indexed ? static_cast<std::size_t>(math::ceil_div(tokens, ratio)) * idx_hd : 0};
+}
+
+std::size_t index_tail_bytes(const ModelConfig& model) noexcept {
+    const int ratio =
+        model.indexer_compress_ratio > 0 ? model.indexer_compress_ratio : k_idx_compress;
+    const int head_dim = model.indexer_head_dim > 0 ? model.indexer_head_dim : k_idx_head_dim;
+    return static_cast<std::size_t>(ratio) * head_dim * sizeof(float);
 }
 
 std::size_t heap_grow_delta(const cuda::Heap& heap, std::size_t target_bytes) noexcept {
@@ -142,7 +149,10 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
     return was_active != any_active();
 }
 
-void register_family() { register_factory(ArchFamily::qwen4, &make_runtime); }
+void register_family() {
+    register_factory(ArchFamily::qwen4, &make_runtime);
+    register_factory(ArchFamily::qwen35moe, &make_runtime);
+}
 
 Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
     : cfg_(cfg),
@@ -151,6 +161,17 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
       stream_(cuda::OwnedStream::create(true)),
       state_(std::make_unique<State>()),
       graphs_enabled_(cfg.use_cuda_graphs) {
+    if (is_qwen35moe()) {
+        SEPPIA_CHECK(!cfg_.vision_path && !cfg_.ple_path && cfg_.loras.empty(),
+                     "qwen35moe: vision, PLE and LoRA weights are unsupported");
+        SEPPIA_CHECK(model_.num_layers > 0 && num_full_layers(model_) <= kv::k_max_full_visits &&
+                         model_.hidden > 0 && model_.q_heads > 0 && model_.kv_heads > 0 &&
+                         model_.q_heads % model_.kv_heads == 0 && model_.head_dim > 0 &&
+                         model_.is_moe() && model_.top_k <= model_.experts &&
+                         model_.vocab_size > 0 && model_.inter_size > 0,
+                     "qwen35moe: invalid model dimensions");
+        cfg_.enable_spec = false;
+    }
     if (edit_plan_.is_active()) {
         if (edit_plan_.kind != edit::Kind::steer) {
             throw std::invalid_argument("qwen4: --ablate is not supported on Qwen4 models");
@@ -205,7 +226,7 @@ Qwen4Runtime::Qwen4Runtime(const RuntimeConfig& cfg, edit::Plan edit_plan)
                       model_.ple_layer_idx < model_.num_layers &&
                       weights_->layers[static_cast<std::size_t>(model_.ple_layer_idx)].ple.valid();
 
-    if (!cfg_.vision_disabled) {
+    if (!is_qwen35moe() && !cfg_.vision_disabled) {
         std::optional<std::filesystem::path> vpath = cfg_.vision_path;
         if (!vpath.has_value()) vpath = find_vision_weights(cfg_.model_path);
         if (vpath.has_value()) {
@@ -268,6 +289,8 @@ std::unique_ptr<draft::Drafter> Qwen4Runtime::make_native_drafter(
 }
 
 void Qwen4Runtime::bind_drafter(draft::Drafter* drafter) {
+    SEPPIA_CHECK(!is_qwen35moe() || drafter == nullptr,
+                 "qwen35moe: speculative decoding is unsupported");
     drafter_ = drafter;
     bound_tree_spec_dev_ = nullptr;
     graphs_.clear();
@@ -298,16 +321,15 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
     state_->max_ctx = ctx_tokens;
     const int ratio =
         model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-    state_->max_qsa_blocks = math::ceil_div(ctx_tokens, ratio);
+    const bool indexed = !is_qwen35moe();
+    state_->max_qsa_blocks = indexed ? math::ceil_div(ctx_tokens, ratio) : 0;
 
     const kv::Format fmt = state_->kv_fmt;
     const bool sealed = kv::is_sealed(fmt);
-    const KvLayoutBytes max_b = kv_layout_bytes(fmt, ctx_tokens, model_);
+    const KvLayoutBytes max_b = kv_layout_bytes(fmt, ctx_tokens, model_, indexed);
     const std::size_t sb = sealed ? kv::seal_sink_visit_bytes(model_) : 0;
     const std::size_t wb = sealed ? kv::seal_win_visit_bytes(model_) : 0;
-    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
-    const std::size_t tail_b =
-        static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd) * sizeof(float);
+    const std::size_t tail_b = indexed ? index_tail_bytes(model_) : 0;
 
     for (int f = 0; f < state_->num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);
@@ -326,8 +348,10 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         } else {
             state_->kv_aux[f] = nullptr;
         }
-        state_->qsa_pool_heaps[fi].reserve(max_b.pool);
-        state_->qsa_k_pool[f] = reinterpret_cast<uint8_t*>(state_->qsa_pool_heaps[fi].base());
+        if (indexed) {
+            state_->qsa_pool_heaps[fi].reserve(max_b.pool);
+            state_->qsa_k_pool[f] = reinterpret_cast<uint8_t*>(state_->qsa_pool_heaps[fi].base());
+        }
     }
 
     if (sealed) {
@@ -360,7 +384,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         }
     }
 
-    {
+    if (indexed) {
         Bump b = Bump::measure();
         std::vector<std::size_t> t_off(static_cast<std::size_t>(state_->num_full));
         for (int f = 0; f < state_->num_full; ++f) {
@@ -449,6 +473,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         const std::size_t qsa_tail_b = state_->qsa_tail_arena.capacity_bytes();
         const int idx_kv_heads =
             model_.indexer_kv_heads > 0 ? model_.indexer_kv_heads : k_idx_kv_heads;
+        const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
         const std::size_t qsa_kidx_b =
             static_cast<std::size_t>(k_max_decode_m) * static_cast<std::size_t>(idx_kv_heads) *
             static_cast<std::size_t>(idx_hd) * sizeof(__nv_bfloat16);
@@ -579,10 +604,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
     }
 
     {
-        const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
-        const std::size_t qsa_tail_total = static_cast<std::size_t>(state_->num_full) *
-                                           static_cast<std::size_t>(ratio) *
-                                           static_cast<std::size_t>(idx_hd) * sizeof(float);
+        const std::size_t qsa_tail_total = static_cast<std::size_t>(state_->num_full) * tail_b;
         const std::size_t logits_b = static_cast<std::size_t>(model_.vocab_size) * sizeof(float);
         Bump b = Bump::measure();
         const std::size_t o_gdn = model::bump_offset(b, state_->gdn_arena.capacity_bytes(), k_align_bytes);
@@ -605,7 +627,7 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         state_->checkpoint_arena.resize(pl);
         state_->ckpt_gdn = state_->checkpoint_arena.at(o_gdn);
         state_->ckpt_ple = state_->has_ple ? state_->checkpoint_arena.at(o_ple) : nullptr;
-        state_->ckpt_qsa_tail = state_->checkpoint_arena.at(o_qsa);
+        state_->ckpt_qsa_tail = indexed ? state_->checkpoint_arena.at(o_qsa) : nullptr;
         state_->ckpt_logits = reinterpret_cast<float*>(state_->checkpoint_arena.at(o_log));
         state_->ckpt_kv_win_bytes = ckpt_wb;
         for (int f = 0; f < state_->num_full; ++f) {
@@ -695,9 +717,19 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
             state_->num_gdn > 0 ? static_cast<std::size_t>(gdn_vh) * sizeof(int32_t) : 0;
         const std::size_t o_gct =
             gdn_ct_bytes > 0 ? model::bump_offset(b, gdn_ct_bytes, k_align_bytes) : 0;
+        const int inject_rows = indexed ? 0 : std::max(prefill_chunk_cap(), k_max_decode_m);
+        const std::size_t inject_bytes = static_cast<std::size_t>(inject_rows) * sizeof(float);
+        const std::size_t o_inject =
+            inject_bytes > 0 ? model::bump_offset(b, inject_bytes, k_align_bytes) : 0;
 
         const std::size_t pl = b.used_bytes(k_align_bytes);
         state_->fixed_io_arena.resize(pl);
+        if (inject_bytes > 0) {
+            void* unit_inject = state_->fixed_io_arena.at(o_inject);
+            const std::vector<float> ones(static_cast<std::size_t>(inject_rows), 1.0f);
+            CUDA_CHECK(cudaMemcpy(unit_inject, ones.data(), inject_bytes, cudaMemcpyHostToDevice));
+            state_->unit_inject = static_cast<const float*>(unit_inject);
+        }
         state_->dev_tokens = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_tok));
         state_->dev_pos = reinterpret_cast<int64_t*>(state_->fixed_io_arena.at(o_pos));
         state_->dev_ple_prev = reinterpret_cast<int32_t*>(state_->fixed_io_arena.at(o_ple_prev));
@@ -963,7 +995,8 @@ void Qwen4Runtime::set_kv_mapped_tokens(int target_tokens) {
 }
 
 void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
-    const KvLayoutBytes b = kv_layout_bytes(state_->kv_fmt, target_tokens, model_);
+    const bool indexed = !is_qwen35moe();
+    const KvLayoutBytes b = kv_layout_bytes(state_->kv_fmt, target_tokens, model_, indexed);
     const bool is_initial = state_->mapped_ctx == 0;
     const int prev_ctx = state_->mapped_ctx;
     const int prev_slots = weights_->moe_cache_live_slots;
@@ -995,7 +1028,8 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
         }
     }
     const KvLayoutBytes step =
-        is_initial ? KvLayoutBytes{} : kv_layout_bytes(state_->kv_fmt, k_kv_grow_step_tokens, model_);
+        is_initial ? KvLayoutBytes{}
+                   : kv_layout_bytes(state_->kv_fmt, k_kv_grow_step_tokens, model_, indexed);
     for (int f = 0; f < state_->num_full; ++f) {
         const auto fi = static_cast<std::size_t>(f);
         grow_and_zero(state_->kv_k_heaps[fi], state_->kv_k[f], b.k, step.k, stream_.get());
@@ -1004,8 +1038,10 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
             grow_and_zero(state_->kv_aux_heaps[fi], state_->kv_aux[f], b.aux, step.aux,
                           stream_.get());
         }
-        grow_and_zero(state_->qsa_pool_heaps[fi], state_->qsa_k_pool[f], b.pool, step.pool,
-                      stream_.get());
+        if (indexed) {
+            grow_and_zero(state_->qsa_pool_heaps[fi], state_->qsa_k_pool[f], b.pool, step.pool,
+                          stream_.get());
+        }
     }
     state_->mapped_ctx = target_tokens;
     if (!is_initial && weights_->moe_cache_live_slots != prev_slots) {
@@ -1019,7 +1055,8 @@ void Qwen4Runtime::grow_kv_mapped(int target_tokens) {
 }
 
 void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
-    const KvLayoutBytes b = kv_layout_bytes(state_->kv_fmt, target_tokens, model_);
+    const bool indexed = !is_qwen35moe();
+    const KvLayoutBytes b = kv_layout_bytes(state_->kv_fmt, target_tokens, model_, indexed);
     const int prev_ctx = state_->mapped_ctx;
     cuda::sync_setup(stream_.get());
     for (int f = 0; f < state_->num_full; ++f) {
@@ -1027,7 +1064,7 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
         state_->kv_k_heaps[fi].shrink(b.k);
         state_->kv_v_heaps[fi].shrink(b.v);
         if (b.aux > 0) state_->kv_aux_heaps[fi].shrink(b.aux);
-        state_->qsa_pool_heaps[fi].shrink(b.pool);
+        if (indexed) state_->qsa_pool_heaps[fi].shrink(b.pool);
     }
     state_->mapped_ctx = target_tokens;
 
@@ -1173,12 +1210,8 @@ void Qwen4Runtime::reset_state() {
 
 std::size_t Qwen4Runtime::full_rows_bytes(int tokens) const noexcept {
     if (tokens <= 0) return 0;
-    const int ratio =
-        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
-    const std::size_t qsa_pool = static_cast<std::size_t>(state_->num_full) *
-                                 static_cast<std::size_t>(math::ceil_div(tokens, ratio)) *
-                                 static_cast<std::size_t>(idx_hd);
+    const auto layout = kv_layout_bytes(state_->kv_fmt, tokens, model_, !is_qwen35moe());
+    const std::size_t qsa_pool = static_cast<std::size_t>(state_->num_full) * layout.pool;
     return kv_cache_bytes(state_->kv_fmt, tokens, model_) + qsa_pool;
 }
 
@@ -1193,16 +1226,14 @@ void Qwen4Runtime::save_device_checkpoint() {
                                    state_->ple_state_arena.capacity_bytes(),
                                    cudaMemcpyDeviceToDevice, stream_.get()));
     }
-    const int ratio =
-        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
-    const std::size_t tail_b =
-        static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd) * sizeof(float);
-    for (int f = 0; f < state_->num_full; ++f) {
-        CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(state_->ckpt_qsa_tail) +
-                                       static_cast<std::size_t>(f) * tail_b,
-                                   state_->qsa_k_tail[f], tail_b, cudaMemcpyDeviceToDevice,
-                                   stream_.get()));
+    if (state_->ckpt_qsa_tail != nullptr) {
+        const std::size_t tail_b = index_tail_bytes(model_);
+        for (int f = 0; f < state_->num_full; ++f) {
+            CUDA_CHECK(cudaMemcpyAsync(static_cast<std::byte*>(state_->ckpt_qsa_tail) +
+                                           static_cast<std::size_t>(f) * tail_b,
+                                       state_->qsa_k_tail[f], tail_b, cudaMemcpyDeviceToDevice,
+                                       stream_.get()));
+        }
     }
     if (kv::is_sealed(state_->kv_fmt) && state_->ckpt_kv_win_bytes > 0) {
         for (int f = 0; f < state_->num_full; ++f) {
@@ -1243,16 +1274,14 @@ void Qwen4Runtime::restore_device_checkpoint() {
                                    state_->ple_state_arena.capacity_bytes(),
                                    cudaMemcpyDeviceToDevice, stream_.get()));
     }
-    const int ratio =
-        model_.indexer_compress_ratio > 0 ? model_.indexer_compress_ratio : k_idx_compress;
-    const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
-    const std::size_t tail_b =
-        static_cast<std::size_t>(ratio) * static_cast<std::size_t>(idx_hd) * sizeof(float);
-    for (int f = 0; f < state_->num_full; ++f) {
-        CUDA_CHECK(cudaMemcpyAsync(state_->qsa_k_tail[f],
-                                   static_cast<const std::byte*>(state_->ckpt_qsa_tail) +
-                                       static_cast<std::size_t>(f) * tail_b,
-                                   tail_b, cudaMemcpyDeviceToDevice, stream_.get()));
+    if (state_->ckpt_qsa_tail != nullptr) {
+        const std::size_t tail_b = index_tail_bytes(model_);
+        for (int f = 0; f < state_->num_full; ++f) {
+            CUDA_CHECK(cudaMemcpyAsync(state_->qsa_k_tail[f],
+                                       static_cast<const std::byte*>(state_->ckpt_qsa_tail) +
+                                           static_cast<std::size_t>(f) * tail_b,
+                                       tail_b, cudaMemcpyDeviceToDevice, stream_.get()));
+        }
     }
     if (kv::is_sealed(state_->kv_fmt) && state_->ckpt_kv_win_bytes > 0) {
         for (int f = 0; f < state_->num_full; ++f) {
@@ -1339,7 +1368,7 @@ std::vector<ConstDeviceSpan> Qwen4Runtime::park_read_spans(int tokens) const {
         out.push_back(ConstDeviceSpan{state_->checkpoint_arena.data(), state_->ckpt_bytes, 0, 1});
     }
     const kv::Format fmt = state_->kv_fmt;
-    const KvLayoutBytes b = kv_layout_bytes(fmt, tokens, model_);
+    const KvLayoutBytes b = kv_layout_bytes(fmt, tokens, model_, !is_qwen35moe());
 
     for (int f = 0; f < state_->num_full; ++f) {
         out.push_back(ConstDeviceSpan{state_->kv_k[f], b.k, 0, 1});
@@ -1352,7 +1381,7 @@ std::vector<ConstDeviceSpan> Qwen4Runtime::park_read_spans(int tokens) const {
             out.push_back(ConstDeviceSpan{state_->kv_k_sink[f], sb, 0, 1});
             out.push_back(ConstDeviceSpan{state_->kv_v_sink[f], sb, 0, 1});
         }
-        out.push_back(ConstDeviceSpan{state_->qsa_k_pool[f], b.pool, 0, 1});
+        if (b.pool > 0) out.push_back(ConstDeviceSpan{state_->qsa_k_pool[f], b.pool, 0, 1});
     }
     return out;
 }
