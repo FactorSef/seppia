@@ -1947,7 +1947,9 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
         pin_budget = std::min(pin_budget, ram_budget);
     }
 
-    const int min_slots = std::min(experts, kernels::moe::k_max_decode_m * model.top_k);
+    const bool is_turing = cfg.facts.cc() == 75;
+    const int verify_slots = std::min(experts, kernels::moe::k_max_decode_m * model.top_k);
+    const int min_slots = is_turing ? model.top_k : verify_slots;
     moe_host::Plan p = moe_host::plan(layer_expert_bytes, experts, min_slots, resident_est,
                                       cfg.vram_budget_bytes, cfg.moe_host_bytes, pin_budget);
     if (p.infeasible) {
@@ -2001,7 +2003,8 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
             }
         }
     }
-    return ResidencyPlan{std::move(p), min_slots, elastic_full};
+    const int floor_slots = cfg.enable_spec ? verify_slots : min_slots;
+    return ResidencyPlan{std::move(p), floor_slots, elastic_full};
 }
 
 std::size_t pinned_bytes(const std::vector<cuda::PinnedHost>& pool, const void* dev) noexcept {

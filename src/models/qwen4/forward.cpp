@@ -1510,30 +1510,39 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
             }
             if (fork_shared) state_->fork_event.record(main_stream);
             kernels::dense::router(rcall, cfg_.facts, cfg_.profile.precision.paths, c.stream);
-            if (cache.active()) {
-                kernels::moe::cache::remap(cache, top_idx.data, tokens * shape.top_k,
-                                           slot_idx.data, c.stream);
-                kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
-            }
-
-            const int32_t* const exec_idx = cache.active() ? slot_idx.data : top_idx.data;
             const auto* x_u16 = reinterpret_cast<const uint16_t*>(x.data);
             const float* exl3_slots_f32 = nullptr;
             const kernels::moe::LaunchPolicy mpol =
                 nn::moe_policy(cfg_.facts, cfg_.profile.precision.paths);
             if (use_exl3_v2) {
                 exl3_slots_f32 = kernels::moe::exl3_up_down_slots(
-                    x_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, exl3_ws.data,
+                    x_u16, tokens, top_idx.data, top_wts.data, lw.moe.experts, exl3_ws.data,
                     exl3_ws.bytes, mpol, c.stream, shape);
             } else {
                 auto* act_u16 = reinterpret_cast<uint16_t*>(up_act.data);
-                kernels::moe::up(x_u16, tokens, exec_idx, lw.moe.experts, act_u16, mpol, c.stream,
-                                 shape);
-
-                kernels::moe::Workspace mws{state_->moe_scratch, state_->moe_scratch_bytes,
-                                            state_->moe_counters, state_->moe_counter_bytes};
-                kernels::moe::down(act_u16, tokens, exec_idx, top_wts.data, lw.moe.experts, nullptr,
-                                   nullptr, moe_acc.data, nullptr, mws, mpol, c.stream, shape);
+                const kernels::moe::Workspace mws{
+                    state_->moe_scratch, state_->moe_scratch_bytes, state_->moe_counters,
+                    state_->moe_counter_bytes};
+                const bool use_cache = cache.active();
+                const int batch_rows = use_cache && cfg_.facts.cc() == 75
+                    ? std::max(1, weights_->moe_cache_floor_slots / shape.top_k)
+                    : tokens;
+                for (int row = 0; row < tokens; row += batch_rows) {
+                    const int rows = std::min(batch_rows, tokens - row);
+                    const int route_offset = row * shape.top_k;
+                    const int32_t* exec_idx = top_idx.data + route_offset;
+                    if (use_cache) {
+                        kernels::moe::cache::remap(cache, exec_idx, rows * shape.top_k,
+                                                   slot_idx.data, c.stream);
+                        kernels::moe::cache::fill(cache, cfg_.facts.sms, c.stream);
+                        exec_idx = slot_idx.data;
+                    }
+                    kernels::moe::up(x_u16 + row * hidden, rows, exec_idx, lw.moe.experts, act_u16,
+                                     mpol, c.stream, shape);
+                    kernels::moe::down(act_u16, rows, exec_idx, top_wts.data + route_offset,
+                                       lw.moe.experts, nullptr, nullptr, moe_acc.data + row * hidden,
+                                       nullptr, mws, mpol, c.stream, shape);
+                }
             }
             if (fork_shared) {
                 state_->fork_event.wait(state_->aux_stream.get());
@@ -1551,7 +1560,7 @@ void Qwen4Runtime::run_moe_and_combine(nn::Ctx& c, const LayerWeights& lw,
                 emit_q8 ? kernels::dense::q8_1_scratch() : kernels::dense::Q8Scratch{};
             if (exl3_slots_f32 != nullptr) {
                 next_hc_q8_ready = kernels_q4::hc_post_combine_moe_slots(
-                    hc_state.data, exl3_slots_f32, exec_idx, shape.top_k, shape.experts,
+                    hc_state.data, exl3_slots_f32, top_idx.data, shape.top_k, shape.experts,
                     shared_out.data, shared_gate.data, inject_w, next_norm_w, hc_norm_out.data,
                     tokens, hidden, hc_count, model_.rms_norm_eps, c.stream,
                     emit_q8 ? q8.qs : nullptr, emit_q8 ? q8.ds : nullptr, cvec_dir);
@@ -1793,6 +1802,10 @@ const float* Qwen4Runtime::run_decode_impl(int m, bool allow_graph, bool record_
                                            const kernels::TreeSpec* tree_spec_dev) {
     SEPPIA_CHECK(m >= 1 && m <= k_max_decode_m, "qwen4: decode width out of range");
     ensure_kv_capacity(state_->cur_pos + m);
+    if (cfg_.facts.cc() == 75 && weights_->moe_cache_floor_slots > 0 &&
+        m * model_.top_k > weights_->moe_cache_floor_slots) {
+        perf::state().note("moe_cache", "decode routes split into cache-sized batches");
+    }
 
     const bool is_tree = (tree_spec_dev != nullptr);
     if (is_tree && tree_spec_dev != bound_tree_spec_dev_) {
