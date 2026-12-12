@@ -93,6 +93,19 @@ void report_cache(const Weights& w) noexcept {
 
 }  // namespace
 
+int Weights::moe_layer_slots(const LayerWeights& layer, int target_slots) const noexcept {
+    const int range = moe_cache_max_slots - moe_cache_floor_slots;
+    const int capacity = layer.moe.cache.slots;
+    if (range == 0) return capacity;
+    return moe_cache_floor_slots +
+           (capacity - moe_cache_floor_slots) * (target_slots - moe_cache_floor_slots) / range;
+}
+
+std::size_t Weights::moe_plane_bytes(const MoeCachePlane& plane, int target_slots) const noexcept {
+    const int slots = moe_layer_slots(layers[plane.layer_idx], target_slots);
+    return static_cast<std::size_t>(slots) * plane.stride_bytes;
+}
+
 bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
     if (moe_cache_planes.empty() || moe_cache_max_slots <= 0) return false;
     target_slots = std::clamp(target_slots, moe_cache_floor_slots, moe_cache_max_slots);
@@ -104,41 +117,40 @@ bool Weights::set_moe_cache_slots(int target_slots, Stream stream) {
         }
         return false;
     };
+    auto resize_layers = [&]() {
+        for (LayerWeights& lw : layers) {
+            auto& cache = lw.moe.cache;
+            if (!cache.is_backed()) continue;
+            const int slots = moe_layer_slots(lw, target_slots);
+            if (cache.live_slots != slots) kernels::moe::cache::resize(cache, slots, stream);
+        }
+    };
     const bool was_active = any_active();
 
     if (target_slots < moe_cache_live_slots) {
-        for (LayerWeights& lw : layers) {
-            if (lw.moe.cache.is_backed()) {
-                kernels::moe::cache::resize(lw.moe.cache, target_slots, stream);
-            }
-        }
+        resize_layers();
         cuda::sync_setup(stream);
-        for (MoeCachePlane& mp : moe_cache_planes) {
-            mp.heap.shrink(static_cast<std::size_t>(target_slots) * mp.stride_bytes);
+        for (MoeCachePlane& plane : moe_cache_planes) {
+            plane.heap.shrink(moe_plane_bytes(plane, target_slots));
         }
-        moe_cache_live_slots = target_slots;
     } else {
-        std::size_t grown = 0;
+        std::vector<std::size_t> mapped_before;
+        mapped_before.reserve(moe_cache_planes.size());
         try {
-            for (; grown < moe_cache_planes.size(); ++grown) {
-                MoeCachePlane& mp = moe_cache_planes[grown];
-                mp.heap.grow(static_cast<std::size_t>(target_slots) * mp.stride_bytes,
-                             mp.chunk_bytes);
+            for (MoeCachePlane& plane : moe_cache_planes) {
+                const std::size_t mapped = plane.heap.mapped_bytes();
+                plane.heap.grow(moe_plane_bytes(plane, target_slots), plane.chunk_bytes);
+                mapped_before.push_back(mapped);
             }
         } catch (...) {
-            for (std::size_t i = 0; i < grown; ++i) {
-                MoeCachePlane& mp = moe_cache_planes[i];
-                mp.heap.shrink(static_cast<std::size_t>(moe_cache_live_slots) * mp.stride_bytes);
+            for (std::size_t i = 0; i < mapped_before.size(); ++i) {
+                moe_cache_planes[i].heap.shrink(mapped_before[i]);
             }
             return false;
         }
-        for (LayerWeights& lw : layers) {
-            if (lw.moe.cache.is_backed()) {
-                kernels::moe::cache::resize(lw.moe.cache, target_slots, stream);
-            }
-        }
-        moe_cache_live_slots = target_slots;
+        resize_layers();
     }
+    moe_cache_live_slots = target_slots;
     return was_active != any_active();
 }
 
@@ -1048,9 +1060,8 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     int next_slots = weights_->moe_cache_max_slots;
     while (next_slots > weights_->moe_cache_live_slots) {
         std::size_t regrow_bytes = 0;
-        for (const MoeCachePlane& mp : weights_->moe_cache_planes) {
-            regrow_bytes +=
-                heap_grow_delta(mp.heap, static_cast<std::size_t>(next_slots) * mp.stride_bytes);
+        for (const MoeCachePlane& plane : weights_->moe_cache_planes) {
+            regrow_bytes += heap_grow_delta(plane.heap, weights_->moe_plane_bytes(plane, next_slots));
         }
         if (regrow_bytes <= avail) break;
         --next_slots;

@@ -26,6 +26,7 @@
 #include <cstdio>
 #include <cstring>
 #include <limits>
+#include <numeric>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -2017,6 +2018,52 @@ std::size_t pinned_bytes(const std::vector<cuda::PinnedHost>& pool, const void* 
 
 constexpr std::size_t k_vmm_plane_min_bytes = std::size_t{2} << 20;
 
+void apply_turing_iq4_xs_slots(const Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
+                               const gguf::File* gguf, moe_host::Plan& plan) {
+    constexpr int k_uniform_slots = 59;
+    constexpr std::array k_layer_slots{
+        88, 75, 82, 69, 77, 65, 40, 48, 55, 58, 41, 55, 59, 64, 86, 44, 45, 59, 82, 40,
+        40, 50, 61, 60, 40, 59, 67, 44, 51, 59, 52, 41, 44, 45, 61, 65, 55, 63, 83, 88};
+    static_assert(std::accumulate(k_layer_slots.begin(), k_layer_slots.end(), 0) == 2360);
+
+    if (cfg.facts.cc() != 75 || cfg.enable_spec || !cfg.loras.empty() || gguf == nullptr ||
+        gguf->kv_string("general.name").value_or("") != "Qwen4-35B-A3B" ||
+        gguf->kv_string("general.quantized_by").value_or("") != "Unsloth" ||
+        model.hidden != 2048 || model.inter_size != 512 || model.experts != 256 || model.top_k != 8 ||
+        plan.slots.size() != k_layer_slots.size() ||
+        !std::all_of(plan.slots.begin(), plan.slots.end(), [](int slots) { return slots == k_uniform_slots; })) {
+        return;
+    }
+
+    constexpr std::size_t k_w13_stride_bytes = *weights::storage_bytes(weights::Storage::iq4_xs, 2048, 1024);
+    constexpr std::size_t k_w2_stride_bytes = *weights::storage_bytes(weights::Storage::q4_k, 512, 2048);
+    const auto experts = static_cast<std::size_t>(model.experts);
+    for (const LayerWeights& layer : w.layers) {
+        const auto& ex = layer.moe.experts;
+        if (ex.w13_format != weights::ExpertFormat::iq4_xs || ex.w2_format != weights::ExpertFormat::q4_k ||
+            ex.w13_scale || ex.w13_factor || ex.w2_scale || ex.w2_factor ||
+            pinned_bytes(w.moe_pinned, ex.w13) != experts * k_w13_stride_bytes ||
+            pinned_bytes(w.moe_pinned, ex.w2) != experts * k_w2_stride_bytes) {
+            return;
+        }
+    }
+
+    const std::size_t gran = w.heap.granularity_bytes();
+    if (gran == 0) return;
+    const auto cache_bytes = [gran, &model](int slots) {
+        const auto count = static_cast<std::size_t>(slots);
+        return kernels::moe::cache::bytes(model.experts, slots) +
+               math::align_up(k_w13_stride_bytes * count, gran) +
+               math::align_up(k_w2_stride_bytes * count, gran);
+    };
+    std::size_t profile_bytes = 0;
+    for (int slots : k_layer_slots) profile_bytes += cache_bytes(slots);
+    if (profile_bytes <= k_layer_slots.size() * cache_bytes(k_uniform_slots)) {
+        std::copy(k_layer_slots.begin(), k_layer_slots.end(), plan.slots.begin());
+        log::info("qwen4: applied sm_75 IQ4_XS MoE cache profile (2360 slots)");
+    }
+}
+
 std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, int floor_slots,
                         Stream stream) {
     namespace cache = kernels::moe::cache;
@@ -2052,6 +2099,7 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
         if (pool >= k_vmm_plane_min_bytes) {
             MoeCachePlane mp{};
             mp.stride_bytes = stride;
+            mp.layer_idx = static_cast<std::size_t>(lw.idx);
             mp.heap.reserve(pool);
             const std::size_t gran = mp.heap.granularity_bytes();
             mp.chunk_bytes = gran * 2;
@@ -2316,7 +2364,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
     w->resolved_policy.embed = w->embed.format;
     w->resolved_policy.is_embed_host = cfg.policy.is_embed_host;
 
-    const ResidencyPlan residency =
+    ResidencyPlan residency =
         plan_moe_residency(bundle, ld.is_gguf(), ld.hf_prefix(), cfg, model, lora_stack.get());
     const moe_host::Plan& moe_plan = residency.plan;
     w->moe_host_layers = moe_plan.host_layers;
@@ -2567,6 +2615,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                       static_cast<int>(head_s.size()), head_s.data());
         log::info(msg);
     }
+    apply_turing_iq4_xs_slots(*w, cfg, model, bundle.gguf(), residency.plan);
     build_caches(*w, residency, experts, stream);
     w->heap.trim();
     ld.release_scratch();

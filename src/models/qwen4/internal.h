@@ -53,6 +53,7 @@ struct MoeCachePlane {
     cuda::Heap heap;
     std::size_t stride_bytes = 0;
     std::size_t chunk_bytes = 0;
+    std::size_t layer_idx = 0;
 };
 
 struct HcWeights {
@@ -143,6 +144,8 @@ struct Weights {
     int moe_host_layers = 0;
     std::size_t moe_host_bytes = 0;
 
+    int moe_layer_slots(const LayerWeights& layer, int target_slots) const noexcept;
+    std::size_t moe_plane_bytes(const MoeCachePlane& plane, int target_slots) const noexcept;
     bool set_moe_cache_slots(int target_slots, Stream stream);
     weights::Dense embed{};
     bool embed_on_host = false;
