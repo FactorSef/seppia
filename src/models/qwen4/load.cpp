@@ -2018,49 +2018,69 @@ std::size_t pinned_bytes(const std::vector<cuda::PinnedHost>& pool, const void* 
 
 constexpr std::size_t k_vmm_plane_min_bytes = std::size_t{2} << 20;
 
-void apply_turing_iq4_xs_slots(const Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
-                               const gguf::File* gguf, moe_host::Plan& plan) {
+void apply_turing_slots(const Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
+                        const gguf::File* gguf, moe_host::Plan& plan) {
     constexpr int k_uniform_slots = 59;
-    constexpr std::array k_layer_slots{
+    constexpr std::uint64_t k_q4_k_m_file_type = 15;
+    constexpr std::array k_iq4_xs_slots{
         88, 75, 82, 69, 77, 65, 40, 48, 55, 58, 41, 55, 59, 64, 86, 44, 45, 59, 82, 40,
         40, 50, 61, 60, 40, 59, 67, 44, 51, 59, 52, 41, 44, 45, 61, 65, 55, 63, 83, 88};
-    static_assert(std::accumulate(k_layer_slots.begin(), k_layer_slots.end(), 0) == 2360);
+    constexpr std::array k_q4_k_m_slots{
+        64, 64, 64, 64, 64, 63, 43, 64, 57, 57, 54, 57, 61, 64, 64, 50, 59, 61, 64, 43,
+        43, 57, 64, 57, 43, 61, 61, 50, 64, 57, 63, 61, 57, 57, 64, 64, 64, 64, 64, 64};
+    constexpr std::array k_q6_k_down_layers{
+        0, 1, 2, 3, 4, 7, 10, 13, 16, 19, 22, 25, 28, 31, 34, 35, 36, 37, 38, 39};
+    static_assert(std::accumulate(k_iq4_xs_slots.begin(), k_iq4_xs_slots.end(), 0) == 2360);
+    static_assert(std::accumulate(k_q4_k_m_slots.begin(), k_q4_k_m_slots.end(), 0) == 2360);
 
     if (cfg.facts.cc() != 75 || cfg.enable_spec || !cfg.loras.empty() || gguf == nullptr ||
         gguf->kv_string("general.name").value_or("") != "Qwen4-35B-A3B" ||
-        gguf->kv_string("general.quantized_by").value_or("") != "Unsloth" ||
         model.hidden != 2048 || model.inter_size != 512 || model.experts != 256 || model.top_k != 8 ||
-        plan.slots.size() != k_layer_slots.size() ||
+        plan.slots.size() != k_iq4_xs_slots.size() || w.layers.size() != plan.slots.size() ||
         !std::all_of(plan.slots.begin(), plan.slots.end(), [](int slots) { return slots == k_uniform_slots; })) {
         return;
     }
 
-    constexpr std::size_t k_w13_stride_bytes = *weights::storage_bytes(weights::Storage::iq4_xs, 2048, 1024);
-    constexpr std::size_t k_w2_stride_bytes = *weights::storage_bytes(weights::Storage::q4_k, 512, 2048);
+    const bool is_q4_k_m = w.layers.front().moe.experts.w13_format == weights::ExpertFormat::q4_k &&
+                          gguf->kv_u64("general.file_type") == k_q4_k_m_file_type;
+    if (!is_q4_k_m && gguf->kv_string("general.quantized_by").value_or("") != "Unsloth") return;
+    const auto& layer_slots = is_q4_k_m ? k_q4_k_m_slots : k_iq4_xs_slots;
+    const auto up_format = is_q4_k_m ? weights::ExpertFormat::q4_k : weights::ExpertFormat::iq4_xs;
+    const auto up_storage = is_q4_k_m ? weights::Storage::q4_k : weights::Storage::iq4_xs;
+    const std::size_t up_stride_bytes = *weights::storage_bytes(up_storage, 2048, 1024);
     const auto experts = static_cast<std::size_t>(model.experts);
-    for (const LayerWeights& layer : w.layers) {
-        const auto& ex = layer.moe.experts;
-        if (ex.w13_format != weights::ExpertFormat::iq4_xs || ex.w2_format != weights::ExpertFormat::q4_k ||
-            ex.w13_scale || ex.w13_factor || ex.w2_scale || ex.w2_factor ||
-            pinned_bytes(w.moe_pinned, ex.w13) != experts * k_w13_stride_bytes ||
-            pinned_bytes(w.moe_pinned, ex.w2) != experts * k_w2_stride_bytes) {
-            return;
-        }
-    }
-
     const std::size_t gran = w.heap.granularity_bytes();
     if (gran == 0) return;
-    const auto cache_bytes = [gran, &model](int slots) {
-        const auto count = static_cast<std::size_t>(slots);
-        return kernels::moe::cache::bytes(model.experts, slots) +
-               math::align_up(k_w13_stride_bytes * count, gran) +
-               math::align_up(k_w2_stride_bytes * count, gran);
-    };
+
+    std::size_t baseline_bytes = 0;
     std::size_t profile_bytes = 0;
-    for (int slots : k_layer_slots) profile_bytes += cache_bytes(slots);
-    if (profile_bytes <= k_layer_slots.size() * cache_bytes(k_uniform_slots)) {
-        std::copy(k_layer_slots.begin(), k_layer_slots.end(), plan.slots.begin());
-        log::info("qwen4: applied sm_75 IQ4_XS MoE cache profile (2360 slots)");
+    for (std::size_t i = 0; i < layer_slots.size(); ++i) {
+        const bool is_q6_k = is_q4_k_m && std::binary_search(
+            k_q6_k_down_layers.begin(), k_q6_k_down_layers.end(), static_cast<int>(i));
+        const auto down_format = is_q6_k ? weights::ExpertFormat::q6_k : weights::ExpertFormat::q4_k;
+        const auto down_storage = is_q6_k ? weights::Storage::q6_k : weights::Storage::q4_k;
+        const std::size_t down_stride_bytes = *weights::storage_bytes(down_storage, 512, 2048);
+        const auto& ex = w.layers[i].moe.experts;
+        if (ex.w13_format != up_format || ex.w2_format != down_format ||
+            ex.w13_scale || ex.w13_factor || ex.w2_scale || ex.w2_factor ||
+            pinned_bytes(w.moe_pinned, ex.w13) != experts * up_stride_bytes ||
+            pinned_bytes(w.moe_pinned, ex.w2) != experts * down_stride_bytes) {
+            return;
+        }
+        const auto cache_bytes = [&](int slots) {
+            const auto count = static_cast<std::size_t>(slots);
+            return kernels::moe::cache::bytes(model.experts, slots) +
+                   math::align_up(up_stride_bytes * count, gran) +
+                   math::align_up(down_stride_bytes * count, gran);
+        };
+        baseline_bytes += cache_bytes(k_uniform_slots);
+        profile_bytes += cache_bytes(layer_slots[i]);
+    }
+
+    if (profile_bytes <= baseline_bytes) {
+        std::copy(layer_slots.begin(), layer_slots.end(), plan.slots.begin());
+        log::info(is_q4_k_m ? "qwen4: applied sm_75 Q4_K_M MoE cache profile (2360 slots)"
+                            : "qwen4: applied sm_75 IQ4_XS MoE cache profile (2360 slots)");
     }
 }
 
@@ -2615,7 +2635,7 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                       static_cast<int>(head_s.size()), head_s.data());
         log::info(msg);
     }
-    apply_turing_iq4_xs_slots(*w, cfg, model, bundle.gguf(), residency.plan);
+    apply_turing_slots(*w, cfg, model, bundle.gguf(), residency.plan);
     build_caches(*w, residency, experts, stream);
     w->heap.trim();
     ld.release_scratch();
