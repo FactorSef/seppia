@@ -1802,6 +1802,7 @@ struct ResidencyPlan {
     moe_host::Plan plan{};
     int floor_slots = 0;
     bool elastic_full = false;
+    kernels::moe::cache::Eviction eviction = kernels::moe::cache::Eviction::lru;
 };
 
 ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
@@ -2019,7 +2020,7 @@ std::size_t pinned_bytes(const std::vector<cuda::PinnedHost>& pool, const void* 
 constexpr std::size_t k_vmm_plane_min_bytes = std::size_t{2} << 20;
 
 void apply_turing_slots(const Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
-                        const gguf::File* gguf, moe_host::Plan& plan) {
+                        const gguf::File* gguf, ResidencyPlan& residency) {
     constexpr int k_uniform_slots = 59;
     constexpr std::uint64_t k_q4_k_m_file_type = 15;
     constexpr std::array k_iq4_xs_slots{
@@ -2033,6 +2034,7 @@ void apply_turing_slots(const Weights& w, const RuntimeConfig& cfg, const ModelC
     static_assert(std::accumulate(k_iq4_xs_slots.begin(), k_iq4_xs_slots.end(), 0) == 2360);
     static_assert(std::accumulate(k_q4_k_m_slots.begin(), k_q4_k_m_slots.end(), 0) == 2360);
 
+    auto& plan = residency.plan;
     if (cfg.facts.cc() != 75 || cfg.enable_spec || !cfg.loras.empty() || gguf == nullptr ||
         gguf->kv_string("general.name").value_or("") != "Qwen4-35B-A3B" ||
         model.hidden != 2048 || model.inter_size != 512 || model.experts != 256 || model.top_k != 8 ||
@@ -2079,12 +2081,16 @@ void apply_turing_slots(const Weights& w, const RuntimeConfig& cfg, const ModelC
 
     if (profile_bytes <= baseline_bytes) {
         std::copy(layer_slots.begin(), layer_slots.end(), plan.slots.begin());
+        if (is_q4_k_m && cfg.moe_cache_frequency) {
+            residency.eviction = kernels::moe::cache::Eviction::frequency;
+            log::info("qwen4: MoE cache eviction=frequency");
+        }
         log::info(is_q4_k_m ? "qwen4: applied sm_75 Q4_K_M MoE cache profile (2360 slots)"
                             : "qwen4: applied sm_75 IQ4_XS MoE cache profile (2360 slots)");
     }
 }
 
-std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, int floor_slots,
+std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, const ResidencyPlan& residency,
                         Stream stream) {
     namespace cache = kernels::moe::cache;
     weights::Expert& ex = lw.moe.experts;
@@ -2108,10 +2114,10 @@ std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, in
         if (src[i] != nullptr && (total[i] == 0 || total[i] % e != 0)) return 0;
     }
     std::size_t vram = cache::bytes(experts, slots);
-    cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, slots);
+    cache::Table t = cache::bind(w.heap.alloc(vram, 256), experts, slots, residency.eviction);
     std::array<void*, cache::k_max_planes> dst{};
     std::size_t layer_slot_bytes = 0;
-    const int floor_clamped = std::min(floor_slots, slots);
+    const int floor_clamped = std::min(residency.floor_slots, slots);
     for (std::size_t i = 0; i < src.size(); ++i) {
         if (src[i] == nullptr) continue;
         const std::size_t stride = total[i] / e;
@@ -2160,7 +2166,7 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
         if (!plan.is_cached(static_cast<int>(il)) && !residency.elastic_full) continue;
         const int layer_slots = residency.elastic_full ? experts : plan.slots[il];
         const std::size_t b =
-            cache_layer(w, w.layers[il], experts, layer_slots, residency.floor_slots, stream);
+            cache_layer(w, w.layers[il], experts, layer_slots, residency, stream);
         if (b == 0) {
             perf::state().note("moe_cache", "unsupported expert layout: layer stays zero-copy");
             continue;
@@ -2635,7 +2641,10 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                       static_cast<int>(head_s.size()), head_s.data());
         log::info(msg);
     }
-    apply_turing_slots(*w, cfg, model, bundle.gguf(), residency.plan);
+    apply_turing_slots(*w, cfg, model, bundle.gguf(), residency);
+    if (cfg.moe_cache_frequency && residency.eviction != kernels::moe::cache::Eviction::frequency) {
+        throw std::invalid_argument("--moe-cache-frequency requires the sm_75 Qwen4 Q4_K_M 2360-slot MoE cache profile");
+    }
     build_caches(*w, residency, experts, stream);
     w->heap.trim();
     ld.release_scratch();

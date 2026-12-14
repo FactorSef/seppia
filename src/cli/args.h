@@ -142,6 +142,7 @@ struct EngineFlags {
     std::string kv_host_budget;
     std::string vram_budget;
     std::string moe_host_mb;
+    bool moe_cache_frequency = false;
     std::string kv_disk;
     std::string kv_disk_budget;
     int min_park_tokens = 256;

@@ -599,9 +599,10 @@ void test_vram_budget_and_moe_host() {
         SEPPIA_TEST_CHECK(help_std.find("--vram-budget") != std::string::npos);
         SEPPIA_TEST_CHECK(help_std.find("--moe-host-mb") == std::string::npos);
         SEPPIA_TEST_CHECK(help_all.find("--moe-host-mb") != std::string::npos);
+        SEPPIA_TEST_CHECK(help_all.find("--moe-cache-frequency") != std::string::npos);
 
         std::vector<std::string> storage = {"seppia", "model", "--vram-budget", "16gb",
-                                            "--moe-host-mb", "6144"};
+                                            "--moe-host-mb", "6144", "--moe-cache-frequency"};
         std::vector<char*> argv;
         for (std::string& s : storage) argv.push_back(s.data());
         ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
@@ -609,6 +610,8 @@ void test_vram_budget_and_moe_host() {
         SEPPIA_TEST_EQ(parsed.vram_budget_bytes, std::size_t{16} << 30);
         SEPPIA_TEST_CHECK(parsed.moe_host_bytes.has_value());
         SEPPIA_TEST_EQ(*parsed.moe_host_bytes, std::size_t{6144} << 20);
+        SEPPIA_TEST_CHECK(parsed.moe_cache_frequency);
+        SEPPIA_TEST_CHECK(!Options{}.moe_cache_frequency);
     }
 
     {

@@ -104,7 +104,6 @@ class LiveEngine final : public Engine {
         models::RuntimeConfig cfg = make_runtime_config(
             resolved, facts, resolved.options.use_pruned_unembed,
             resolved.profile.drafter != draft::Kind::none);
-        cfg.model = models::detect_model(cfg.model_path).config;
         edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
         runtime_ = models::open_model(cfg, std::move(edit_plan));
         if (facts.cc() == 75) {

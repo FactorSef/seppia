@@ -31,7 +31,6 @@ LogitsSession::LogitsSession(const Options& options) {
 
     register_builtin_models();
     models::RuntimeConfig cfg = make_runtime_config(resolved, facts, false, false);
-    cfg.model = models::detect_model(cfg.model_path).config;
     edit::Plan edit_plan = edit::load(resolved.options.edit, nullptr, cfg.model);
     runtime_ = models::open_model(cfg, std::move(edit_plan));
     runtime_->finalize_ctx_and_graphs(fit_ctx_or_throw(

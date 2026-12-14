@@ -17,7 +17,20 @@ constexpr std::size_t k_chunk_vec = static_cast<std::size_t>(k_fill_threads) * k
 constexpr int k_fill_max_blocks = 16;
 constexpr int k_ctl_words = 4;
 constexpr std::size_t k_align_bytes = 256;
+constexpr int k_frequency_experts = 256;
+constexpr int k_frequency_routes = 8;
+constexpr uint32_t k_frequency_decay_steps = 32;
 constexpr uint64_t k_pinned_key = ~uint64_t{0};
+
+static_assert(k_ctl_words * sizeof(uint32_t) + k_frequency_experts + sizeof(Stats) <= 2 * k_align_bytes);
+
+__device__ __forceinline__ uint8_t* frequencies(const Table& t) {
+    return reinterpret_cast<uint8_t*>(t.ctl + k_ctl_words);
+}
+
+__device__ __forceinline__ void count_access(uint8_t& count) {
+    count += static_cast<uint8_t>(count < 255u);
+}
 
 struct RemapSmem {
     uint64_t key[k_max_experts];
@@ -116,6 +129,7 @@ __global__ void seed_kernel(Table t) {
     if (tid < k_ctl_words) {
         t.ctl[tid] = tid == 3 ? static_cast<uint32_t>(t.slots) : 0u;
     }
+    if (t.eviction == Eviction::frequency && tid < k_frequency_experts) frequencies(t)[tid] = 0;
     if (tid == 0) *t.stats = Stats{};
 }
 
@@ -139,12 +153,20 @@ __global__ void resize_kernel(Table t, int new_live) {
     if (tid == 0) t.ctl[3] = static_cast<uint32_t>(new_live);
 }
 
+template <bool CountFrequency>
 __global__ void __launch_bounds__(k_max_experts)
 remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restrict__ out_idx) {
     __shared__ RemapSmem sh;
     const int tid = static_cast<int>(threadIdx.x);
     const int stride = static_cast<int>(blockDim.x);
     const uint32_t clock = t.ctl[0] + 1u;
+    if constexpr (CountFrequency) {
+        const uint32_t prior_step = clock - 1u;
+        if (prior_step != 0u && prior_step % k_frequency_decay_steps == 0u) {
+            frequencies(t)[tid] >>= 1;
+            __syncthreads();
+        }
+    }
 
     static_assert(1 + k_max_experts / 32 <= 33);
     if (n <= 64 && n <= stride) {
@@ -169,6 +191,9 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
                     const unsigned active = (n == 32) ? 0xffffffffu : ((1u << n) - 1u);
                     const unsigned peers = __match_any_sync(active, e);
                     const bool first = (peers & ((1u << tid) - 1u)) == 0u;
+                    if constexpr (CountFrequency) {
+                        if (first) count_access(frequencies(t)[e]);
+                    }
                     const int unique_hits = __popc(__ballot_sync(active, first));
                     if (tid == 0) {
                         t.ctl[0] = clock;
@@ -203,9 +228,14 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     const int live = static_cast<int>(t.ctl[3]);
     if (tid < t.experts) sh.state[tid] = 0;
     if (tid < live) {
-        const uint64_t stamp =
-            t.slot_expert[tid] < 0 ? 0ULL : (static_cast<uint64_t>(t.slot_stamp[tid]) + 1ULL);
-        sh.key[tid] = (stamp << 32) | static_cast<uint32_t>(tid);
+        const int resident = t.slot_expert[tid];
+        const uint64_t stamp = resident < 0 ? 0ULL : (static_cast<uint64_t>(t.slot_stamp[tid]) + 1ULL);
+        if constexpr (CountFrequency) {
+            const uint64_t count = resident < 0 ? 0 : frequencies(t)[resident];
+            sh.key[tid] = (count << 44) | (stamp << 10) | static_cast<uint32_t>(tid);
+        } else {
+            sh.key[tid] = (stamp << 32) | static_cast<uint32_t>(tid);
+        }
     }
     __syncthreads();
 
@@ -218,6 +248,9 @@ remap_kernel(Table t, const int32_t* __restrict__ idx, int n, int32_t* __restric
     if (e < t.experts) {
         slot = t.expert_slot[e];
         want = sh.state[e] != 0;
+        if constexpr (CountFrequency) {
+            if (want) count_access(frequencies(t)[e]);
+        }
         sh.slot_of[e] = slot;
     }
     const bool hit = want && slot >= 0;
@@ -427,8 +460,10 @@ std::size_t bytes(int experts, int slots) noexcept {
            math::align_up(sizeof(Stats), k_align_bytes);
 }
 
-Table bind(void* base, int experts, int slots) {
+Table bind(void* base, int experts, int slots, Eviction eviction) {
     SEPPIA_CHECK(base != nullptr, "moe::cache::bind: null base");
+    SEPPIA_CHECK(eviction != Eviction::frequency || experts == k_frequency_experts,
+                 "moe::cache::bind: frequency eviction requires 256 experts");
     auto* p = static_cast<std::byte*>(base);
     std::size_t off = 0;
     auto take = [&](std::size_t n_bytes) -> void* {
@@ -445,12 +480,15 @@ Table bind(void* base, int experts, int slots) {
     t.job_slot = static_cast<int32_t*>(take(s * sizeof(int32_t)));
     t.job_expert = static_cast<int32_t*>(take(s * sizeof(int32_t)));
     t.ctl = static_cast<uint32_t*>(take(k_ctl_words * sizeof(uint32_t)));
-    t.stats = static_cast<Stats*>(take(sizeof(Stats)));
+    auto* stats = static_cast<std::byte*>(take(sizeof(Stats)));
+    if (eviction == Eviction::frequency) stats += k_align_bytes - sizeof(Stats);
+    t.stats = reinterpret_cast<Stats*>(stats);
     t.experts = experts;
     t.slots = slots;
     t.live_slots = slots;
     t.min_occupied_slots = slots;
     t.has_remapped = slots < experts;
+    t.eviction = eviction;
     return t;
 }
 
@@ -486,7 +524,12 @@ void remap(const Table& t, const int32_t* idx, int n, int32_t* out, cudaStream_t
     SEPPIA_CHECK(idx != nullptr && out != nullptr && n > 0, "moe::cache::remap: invalid input");
     SEPPIA_CHECK(n <= t.live_slots || t.live_slots == t.experts,
                  "moe::cache::remap: active set may exceed slot pool");
-    remap_kernel<<<1, block_threads(t.experts), 0, stream>>>(t, idx, n, out);
+    const int threads = block_threads(t.experts);
+    if (t.eviction == Eviction::frequency && n == k_frequency_routes) {
+        remap_kernel<true><<<1, threads, 0, stream>>>(t, idx, n, out);
+    } else {
+        remap_kernel<false><<<1, threads, 0, stream>>>(t, idx, n, out);
+    }
     CUDA_CHECK(cudaGetLastError());
 }
 

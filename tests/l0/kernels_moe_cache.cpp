@@ -2,6 +2,7 @@
 
 #include "kernels/moe/cache.h"
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
 #include <set>
@@ -314,6 +315,41 @@ void test_wide_fast_hit_and_miss() {
     SEPPIA_TEST_EQ(st.misses, 1ULL);
 }
 
+void test_frequency_eviction() {
+    constexpr int k_routed_experts = 256;
+    constexpr int k_resident_slots = 10;
+    GpuContext ctx;
+    cuda::DeviceBuffer memory(cache::bytes(k_routed_experts, k_resident_slots));
+    std::array<int32_t, 8> indices{1, 2, 3, 4, 5, 6, 7, 0};
+    DeviceArray<int32_t> input(indices.size());
+    DeviceArray<int32_t> output(indices.size());
+    for (const auto policy : {cache::Eviction::lru, cache::Eviction::frequency}) {
+        const auto table = cache::bind(memory.data(), k_routed_experts, k_resident_slots, policy);
+        const auto route = [&](int32_t expert) {
+            indices.back() = expert;
+            input.upload(indices);
+            cache::remap(table, input.get(), static_cast<int>(indices.size()), output.get(), ctx.stream.get());
+            ctx.sync();
+        };
+
+        cache::seed(table, ctx.stream.get());
+        for (int step = 0; step < 3; ++step) route(0);
+        route(8);
+        route(9);
+        route(10);
+        const int expected = policy == cache::Eviction::frequency ? 8 : 0;
+        SEPPIA_TEST_EQ(output.download().back(), expected);
+
+        cache::seed(table, ctx.stream.get());
+        for (int step = 0; step < 3; ++step) route(0);
+        for (int step = 0; step < 27; ++step) route(9);
+        route(8);
+        route(8);
+        route(10);
+        SEPPIA_TEST_EQ(output.download().back(), 0);
+    }
+}
+
 }  // namespace
 
 int main() {
@@ -326,5 +362,6 @@ int main() {
         test_split_tiles_preserves_cache(fx);
         test_resize_shrink_and_regrow(fx);
         test_wide_fast_hit_and_miss();
+        test_frequency_eviction();
     });
 }

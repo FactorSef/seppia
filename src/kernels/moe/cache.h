@@ -29,6 +29,8 @@ struct Stats {
     unsigned long long misses = 0;
 };
 
+enum class Eviction : uint8_t { lru, frequency };
+
 struct Table {
     int32_t* expert_slot = nullptr;
     int32_t* slot_expert = nullptr;
@@ -42,6 +44,7 @@ struct Table {
     int live_slots = 0;
     int min_occupied_slots = 0;
     bool has_remapped = false;
+    Eviction eviction = Eviction::lru;
     Plane planes[k_max_planes]{};
     int plane_count = 0;
 
@@ -53,7 +56,7 @@ static_assert(std::is_trivially_copyable_v<Table>);
 static_assert(std::is_trivially_copyable_v<StagePlanes>);
 
 std::size_t bytes(int experts, int slots) noexcept;
-Table bind(void* base, int experts, int slots);
+Table bind(void* base, int experts, int slots, Eviction eviction = Eviction::lru);
 void seed(const Table& t, cudaStream_t stream);
 void resize(Table& t, int live_slots, cudaStream_t stream);
 void remap(const Table& t, const int32_t* idx, int n, int32_t* out, cudaStream_t stream);
