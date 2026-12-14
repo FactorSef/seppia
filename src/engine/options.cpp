@@ -326,9 +326,6 @@ Options options_from_env(Options base) {
 }
 
 void validate_options(const Options& options) {
-    if (options.moe_cache_frequency && !options.use_moe_cache_profile) {
-        throw std::invalid_argument("--moe-cache-frequency on requires --use-moe-cache-profile on");
-    }
     if (options.device_index < 0) {
         throw std::invalid_argument("device_index must be non-negative");
     }

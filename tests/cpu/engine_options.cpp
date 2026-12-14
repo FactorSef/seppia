@@ -547,8 +547,11 @@ void test_moe_cache_switches() {
     SEPPIA_TEST_CHECK(lru_profile.use_moe_cache_profile && !lru_profile.moe_cache_frequency);
     const Options bare = parse_options({"seppia", "model", "--use-moe-cache-profile", "--moe-cache-frequency"});
     SEPPIA_TEST_CHECK(bare.use_moe_cache_profile && bare.moe_cache_frequency);
-    SEPPIA_TEST_THROWS((void)parse_options({"seppia", "model", "--moe-cache-frequency", "on"}),
-                       std::invalid_argument);
+    const Options frequency = parse_options({"seppia", "model", "--moe-cache-frequency", "on"});
+    SEPPIA_TEST_CHECK(!frequency.use_moe_cache_profile && frequency.moe_cache_frequency);
+    const Options frequency_without_profile = parse_options({"seppia", "model", "--use-moe-cache-profile", "off",
+                                                            "--moe-cache-frequency", "on"});
+    SEPPIA_TEST_CHECK(!frequency_without_profile.use_moe_cache_profile && frequency_without_profile.moe_cache_frequency);
     SEPPIA_TEST_THROWS((void)parse_options({"seppia", "model", "--use-moe-cache-profile=bad"}),
                        std::invalid_argument);
     SEPPIA_TEST_THROWS((void)parse_options({"seppia", "model", "--moe-cache-frequency=bad"}),

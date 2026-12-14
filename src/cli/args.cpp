@@ -504,7 +504,7 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
               "use the tuned 2360-slot Qwen4 MoE cache profile (default: off, bare: on)",
               &f.use_moe_cache_profile, "on", accepts_on_off);
     ap.toggle("--moe-cache-frequency", "on|off",
-              "use frequency-based eviction with the tuned Qwen4 Q4_K_M cache profile (default: off, bare: on)",
+              "use frequency-based MoE cache eviction for Qwen4 Q4_K_M (default: off, bare: on)",
               &f.moe_cache_frequency, "on", accepts_on_off);
     ap.option("--kv-disk", "off|auto|DIR",
               "NVMe KV parking (auto: $SEPPIA_KV_DISK_DIR or ~/.cache/seppia/kv)", &f.kv_disk);

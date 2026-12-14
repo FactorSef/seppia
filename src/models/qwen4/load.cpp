@@ -2019,11 +2019,11 @@ std::size_t pinned_bytes(const std::vector<cuda::PinnedHost>& pool, const void* 
 }
 
 constexpr std::size_t k_vmm_plane_min_bytes = std::size_t{2} << 20;
+constexpr std::uint64_t k_q4_k_m_file_type = 15;
 
 bool apply_tuned_slots(const Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
                        const gguf::File* gguf, ResidencyPlan& residency) {
     constexpr int k_uniform_slots = 59;
-    constexpr std::uint64_t k_q4_k_m_file_type = 15;
     constexpr std::array k_iq4_xs_slots{
         88, 75, 82, 69, 77, 65, 40, 48, 55, 58, 41, 55, 59, 64, 86, 44, 45, 59, 82, 40,
         40, 50, 61, 60, 40, 59, 67, 44, 51, 59, 52, 41, 44, 45, 61, 65, 55, 63, 83, 88};
@@ -2082,10 +2082,6 @@ bool apply_tuned_slots(const Weights& w, const RuntimeConfig& cfg, const ModelCo
 
     if (profile_bytes > baseline_bytes) return false;
     std::copy(layer_slots.begin(), layer_slots.end(), plan.slots.begin());
-    if (is_q4_k_m && cfg.moe_cache_frequency) {
-        residency.eviction = kernels::moe::cache::Eviction::frequency;
-        log::info("qwen4: MoE cache eviction=frequency");
-    }
     char msg[112];
     std::snprintf(msg, sizeof(msg), "qwen4: applied sm_%d %s MoE cache profile (2360 slots)",
                   cfg.facts.cc(), is_q4_k_m ? "Q4_K_M" : "IQ4_XS");
@@ -2179,7 +2175,12 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
         ++cached;
     }
     cuda::sync_setup(stream);
-    if (cached == 0) return;
+    if (cached == 0) {
+        if (residency.eviction == kernels::moe::cache::Eviction::frequency) {
+            throw std::invalid_argument("--moe-cache-frequency on requires at least one MoE layer cached in VRAM");
+        }
+        return;
+    }
     w.moe_cache_max_slots = slots;
     w.moe_cache_live_slots = slots;
     w.moe_cache_floor_slots = std::min(residency.floor_slots, slots);
@@ -2189,6 +2190,9 @@ void build_caches(Weights& w, const ResidencyPlan& residency, int experts, Strea
                   slots, experts, cached, static_cast<double>(vram) / k_gib_bytes,
                   static_cast<double>(cuda::PinnedHost::total_pinned_bytes()) / k_gib_bytes);
     log::info(msg);
+    if (residency.eviction == kernels::moe::cache::Eviction::frequency) {
+        log::info("qwen4: MoE cache eviction=frequency");
+    }
 }
 
 }  // namespace
@@ -2200,6 +2204,14 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
         extra.push_back(*cfg.ple_path);
     }
     checkpoint::Bundle bundle(cfg.model_path, extra);
+    const auto* gguf = bundle.gguf();
+    if (cfg.moe_cache_frequency &&
+        (gguf == nullptr || gguf->kv_string("general.name").value_or("") != "Qwen4-35B-A3B" ||
+         gguf->kv_u64("general.file_type") != k_q4_k_m_file_type ||
+         model.hidden != 2048 || model.inter_size != 512 || model.experts != 256 || model.top_k != 8 ||
+         cfg.enable_spec || !cfg.loras.empty())) {
+        throw std::invalid_argument("--moe-cache-frequency on requires Qwen4-35B-A3B Q4_K_M with --drafter none and no LoRA");
+    }
     cuda::Uploader uploader;
 
     auto w = std::make_unique<Weights>();
@@ -2644,13 +2656,11 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                       static_cast<int>(head_s.size()), head_s.data());
         log::info(msg);
     }
-    if (cfg.use_moe_cache_profile && !apply_tuned_slots(*w, cfg, model, bundle.gguf(), residency)) {
+    if (cfg.use_moe_cache_profile && !apply_tuned_slots(*w, cfg, model, gguf, residency)) {
         throw std::invalid_argument("--use-moe-cache-profile on requires matching Qwen4 Q4_K_M or IQ4_XS weights "
                                     "and a VRAM budget for the 2360-slot MoE cache profile");
     }
-    if (cfg.moe_cache_frequency && residency.eviction != kernels::moe::cache::Eviction::frequency) {
-        throw std::invalid_argument("--moe-cache-frequency requires the Qwen4 Q4_K_M 2360-slot MoE cache profile");
-    }
+    if (cfg.moe_cache_frequency) residency.eviction = kernels::moe::cache::Eviction::frequency;
     build_caches(*w, residency, experts, stream);
     w->heap.trim();
     ld.release_scratch();
