@@ -523,6 +523,38 @@ void test_warm_prefix() {
     SEPPIA_TEST_CHECK(custom_text.ends_with("[user]"));
 }
 
+void test_moe_cache_switches() {
+    const auto parse_options = [](std::vector<std::string> arguments) {
+        cli::EngineFlags flags;
+        cli::ArgParser parser("seppia test", "test");
+        cli::add_engine_flags(parser, flags);
+        std::vector<char*> argv;
+        for (auto& argument : arguments) argv.push_back(argument.data());
+        parser.parse_or_throw(static_cast<int>(argv.size()), argv.data());
+        return cli::build_engine_options(parser, flags);
+    };
+
+    const Options defaults = parse_options({"seppia", "model"});
+    SEPPIA_TEST_CHECK(!defaults.use_moe_cache_profile && !defaults.moe_cache_frequency);
+    const Options enabled = parse_options({"seppia", "model", "--use-moe-cache-profile", "on",
+                                          "--moe-cache-frequency=on"});
+    SEPPIA_TEST_CHECK(enabled.use_moe_cache_profile && enabled.moe_cache_frequency);
+    const Options disabled = parse_options({"seppia", "model", "--use-moe-cache-profile", "off",
+                                           "--moe-cache-frequency=off"});
+    SEPPIA_TEST_CHECK(!disabled.use_moe_cache_profile && !disabled.moe_cache_frequency);
+    const Options lru_profile = parse_options({"seppia", "model", "--use-moe-cache-profile=on",
+                                              "--moe-cache-frequency", "off"});
+    SEPPIA_TEST_CHECK(lru_profile.use_moe_cache_profile && !lru_profile.moe_cache_frequency);
+    const Options bare = parse_options({"seppia", "model", "--use-moe-cache-profile", "--moe-cache-frequency"});
+    SEPPIA_TEST_CHECK(bare.use_moe_cache_profile && bare.moe_cache_frequency);
+    SEPPIA_TEST_THROWS((void)parse_options({"seppia", "model", "--moe-cache-frequency", "on"}),
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_options({"seppia", "model", "--use-moe-cache-profile=bad"}),
+                       std::invalid_argument);
+    SEPPIA_TEST_THROWS((void)parse_options({"seppia", "model", "--moe-cache-frequency=bad"}),
+                       std::invalid_argument);
+}
+
 void test_vram_budget_and_moe_host() {
     SEPPIA_TEST_EQ(parse_vram_budget("--vram-budget", "auto"), std::size_t{0});
     SEPPIA_TEST_EQ(parse_vram_budget("--vram-budget", "off"), std::size_t{0});
@@ -599,10 +631,9 @@ void test_vram_budget_and_moe_host() {
         SEPPIA_TEST_CHECK(help_std.find("--vram-budget") != std::string::npos);
         SEPPIA_TEST_CHECK(help_std.find("--moe-host-mb") == std::string::npos);
         SEPPIA_TEST_CHECK(help_all.find("--moe-host-mb") != std::string::npos);
-        SEPPIA_TEST_CHECK(help_all.find("--moe-cache-frequency") != std::string::npos);
 
         std::vector<std::string> storage = {"seppia", "model", "--vram-budget", "16gb",
-                                            "--moe-host-mb", "6144", "--moe-cache-frequency"};
+                                            "--moe-host-mb", "6144"};
         std::vector<char*> argv;
         for (std::string& s : storage) argv.push_back(s.data());
         ap.parse_or_throw(static_cast<int>(argv.size()), argv.data());
@@ -610,8 +641,6 @@ void test_vram_budget_and_moe_host() {
         SEPPIA_TEST_EQ(parsed.vram_budget_bytes, std::size_t{16} << 30);
         SEPPIA_TEST_CHECK(parsed.moe_host_bytes.has_value());
         SEPPIA_TEST_EQ(*parsed.moe_host_bytes, std::size_t{6144} << 20);
-        SEPPIA_TEST_CHECK(parsed.moe_cache_frequency);
-        SEPPIA_TEST_CHECK(!Options{}.moe_cache_frequency);
     }
 
     {
@@ -1131,6 +1160,7 @@ int main() {
         test_arg_parser();
         test_warm_prefix();
         test_vram_budget_and_moe_host();
+        test_moe_cache_switches();
         test_doctor_build_info();
         test_cli_flag_fixes_and_subcommands();
         test_control_vector_cli_and_env();

@@ -1949,9 +1949,10 @@ ResidencyPlan plan_moe_residency(const checkpoint::Bundle& bundle, bool is_gguf,
         pin_budget = std::min(pin_budget, ram_budget);
     }
 
-    const bool is_turing = cfg.facts.cc() == 75;
+    const bool use_single_token_floor = cfg.facts.cc() == 75 ||
+                                        (cfg.use_moe_cache_profile && !cfg.enable_spec);
     const int verify_slots = std::min(experts, kernels::moe::k_max_decode_m * model.top_k);
-    const int min_slots = is_turing ? model.top_k : verify_slots;
+    const int min_slots = use_single_token_floor ? model.top_k : verify_slots;
     moe_host::Plan p = moe_host::plan(layer_expert_bytes, experts, min_slots, resident_est,
                                       cfg.vram_budget_bytes, cfg.moe_host_bytes, pin_budget);
     if (p.infeasible) {
@@ -2019,8 +2020,8 @@ std::size_t pinned_bytes(const std::vector<cuda::PinnedHost>& pool, const void* 
 
 constexpr std::size_t k_vmm_plane_min_bytes = std::size_t{2} << 20;
 
-void apply_turing_slots(const Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
-                        const gguf::File* gguf, ResidencyPlan& residency) {
+bool apply_tuned_slots(const Weights& w, const RuntimeConfig& cfg, const ModelConfig& model,
+                       const gguf::File* gguf, ResidencyPlan& residency) {
     constexpr int k_uniform_slots = 59;
     constexpr std::uint64_t k_q4_k_m_file_type = 15;
     constexpr std::array k_iq4_xs_slots{
@@ -2035,24 +2036,24 @@ void apply_turing_slots(const Weights& w, const RuntimeConfig& cfg, const ModelC
     static_assert(std::accumulate(k_q4_k_m_slots.begin(), k_q4_k_m_slots.end(), 0) == 2360);
 
     auto& plan = residency.plan;
-    if (cfg.facts.cc() != 75 || cfg.enable_spec || !cfg.loras.empty() || gguf == nullptr ||
+    if (cfg.enable_spec || !cfg.loras.empty() || gguf == nullptr || residency.elastic_full ||
         gguf->kv_string("general.name").value_or("") != "Qwen4-35B-A3B" ||
         model.hidden != 2048 || model.inter_size != 512 || model.experts != 256 || model.top_k != 8 ||
         plan.slots.size() != k_iq4_xs_slots.size() || w.layers.size() != plan.slots.size() ||
         !std::all_of(plan.slots.begin(), plan.slots.end(), [](int slots) { return slots == k_uniform_slots; })) {
-        return;
+        return false;
     }
 
     const bool is_q4_k_m = w.layers.front().moe.experts.w13_format == weights::ExpertFormat::q4_k &&
                           gguf->kv_u64("general.file_type") == k_q4_k_m_file_type;
-    if (!is_q4_k_m && gguf->kv_string("general.quantized_by").value_or("") != "Unsloth") return;
+    if (!is_q4_k_m && gguf->kv_string("general.quantized_by").value_or("") != "Unsloth") return false;
     const auto& layer_slots = is_q4_k_m ? k_q4_k_m_slots : k_iq4_xs_slots;
     const auto up_format = is_q4_k_m ? weights::ExpertFormat::q4_k : weights::ExpertFormat::iq4_xs;
     const auto up_storage = is_q4_k_m ? weights::Storage::q4_k : weights::Storage::iq4_xs;
     const std::size_t up_stride_bytes = *weights::storage_bytes(up_storage, 2048, 1024);
     const auto experts = static_cast<std::size_t>(model.experts);
     const std::size_t gran = w.heap.granularity_bytes();
-    if (gran == 0) return;
+    if (gran == 0) return false;
 
     std::size_t baseline_bytes = 0;
     std::size_t profile_bytes = 0;
@@ -2067,7 +2068,7 @@ void apply_turing_slots(const Weights& w, const RuntimeConfig& cfg, const ModelC
             ex.w13_scale || ex.w13_factor || ex.w2_scale || ex.w2_factor ||
             pinned_bytes(w.moe_pinned, ex.w13) != experts * up_stride_bytes ||
             pinned_bytes(w.moe_pinned, ex.w2) != experts * down_stride_bytes) {
-            return;
+            return false;
         }
         const auto cache_bytes = [&](int slots) {
             const auto count = static_cast<std::size_t>(slots);
@@ -2079,15 +2080,17 @@ void apply_turing_slots(const Weights& w, const RuntimeConfig& cfg, const ModelC
         profile_bytes += cache_bytes(layer_slots[i]);
     }
 
-    if (profile_bytes <= baseline_bytes) {
-        std::copy(layer_slots.begin(), layer_slots.end(), plan.slots.begin());
-        if (is_q4_k_m && cfg.moe_cache_frequency) {
-            residency.eviction = kernels::moe::cache::Eviction::frequency;
-            log::info("qwen4: MoE cache eviction=frequency");
-        }
-        log::info(is_q4_k_m ? "qwen4: applied sm_75 Q4_K_M MoE cache profile (2360 slots)"
-                            : "qwen4: applied sm_75 IQ4_XS MoE cache profile (2360 slots)");
+    if (profile_bytes > baseline_bytes) return false;
+    std::copy(layer_slots.begin(), layer_slots.end(), plan.slots.begin());
+    if (is_q4_k_m && cfg.moe_cache_frequency) {
+        residency.eviction = kernels::moe::cache::Eviction::frequency;
+        log::info("qwen4: MoE cache eviction=frequency");
     }
+    char msg[112];
+    std::snprintf(msg, sizeof(msg), "qwen4: applied sm_%d %s MoE cache profile (2360 slots)",
+                  cfg.facts.cc(), is_q4_k_m ? "Q4_K_M" : "IQ4_XS");
+    log::info(msg);
+    return true;
 }
 
 std::size_t cache_layer(Weights& w, LayerWeights& lw, int experts, int slots, const ResidencyPlan& residency,
@@ -2641,9 +2644,12 @@ std::unique_ptr<Weights> load_weights(const RuntimeConfig& cfg, const ModelConfi
                       static_cast<int>(head_s.size()), head_s.data());
         log::info(msg);
     }
-    apply_turing_slots(*w, cfg, model, bundle.gguf(), residency);
+    if (cfg.use_moe_cache_profile && !apply_tuned_slots(*w, cfg, model, bundle.gguf(), residency)) {
+        throw std::invalid_argument("--use-moe-cache-profile on requires matching Qwen4 Q4_K_M or IQ4_XS weights "
+                                    "and a VRAM budget for the 2360-slot MoE cache profile");
+    }
     if (cfg.moe_cache_frequency && residency.eviction != kernels::moe::cache::Eviction::frequency) {
-        throw std::invalid_argument("--moe-cache-frequency requires the sm_75 Qwen4 Q4_K_M 2360-slot MoE cache profile");
+        throw std::invalid_argument("--moe-cache-frequency requires the Qwen4 Q4_K_M 2360-slot MoE cache profile");
     }
     build_caches(*w, residency, experts, stream);
     w->heap.trim();

@@ -73,6 +73,7 @@ struct RuntimeConfig {
     std::size_t vram_budget_bytes = 0;
     std::optional<std::size_t> moe_host_bytes;
     bool moe_cache_frequency = false;
+    bool use_moe_cache_profile = false;
 };
 
 struct PrefillRequest {

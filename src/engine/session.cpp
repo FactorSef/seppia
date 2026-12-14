@@ -41,10 +41,10 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.vision_disabled = resolved.options.overrides.has_vision.has_value() &&
                           !*resolved.options.overrides.has_vision;
     const auto detected = models::detect_model(cfg.model_path);
-    if (resolved.options.moe_cache_frequency &&
-        (detected.family != models::ArchFamily::qwen4 || facts.cc() != 75 || enable_spec ||
+    if (resolved.options.use_moe_cache_profile &&
+        (detected.family != models::ArchFamily::qwen4 || enable_spec ||
          resolved.options.overrides.drafter != draft::Kind::none || !cfg.loras.empty())) {
-        throw std::invalid_argument("--moe-cache-frequency requires Qwen4 on sm_75 with --drafter none and no LoRA");
+        throw std::invalid_argument("the tuned MoE cache profile requires Qwen4 with --drafter none and no LoRA");
     }
     cfg.model = detected.config;
     cfg.facts = facts;
@@ -59,6 +59,7 @@ models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const
     cfg.vram_budget_bytes = resolved.vram_budget_bytes;
     cfg.moe_host_bytes = resolved.options.moe_host_bytes;
     cfg.moe_cache_frequency = resolved.options.moe_cache_frequency;
+    cfg.use_moe_cache_profile = resolved.options.use_moe_cache_profile;
     return cfg;
 }
 

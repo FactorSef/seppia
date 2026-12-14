@@ -81,6 +81,13 @@ bool one_of(std::string_view value, std::initializer_list<std::string_view> name
     return std::find(names.begin(), names.end(), lower) != names.end();
 }
 
+bool parse_on_off(std::string_view flag, std::string_view value) {
+    const std::string lower = parse::ascii_lower(value);
+    if (lower == "on") return true;
+    if (lower == "off") return false;
+    parse::fail(flag, value, "expected on or off");
+}
+
 void check_range(double v, double lo, double hi, const char* msg) {
     if (!(v >= lo && v <= hi)) throw std::invalid_argument(msg);
 }
@@ -447,6 +454,7 @@ std::filesystem::path default_kv_disk_dir() {
 }
 
 void add_engine_flags(ArgParser& ap, EngineFlags& f) {
+    const auto accepts_on_off = [](std::string_view v) { return one_of(v, {"on", "off"}); };
     ap.positional("MODEL", "model checkpoint directory (Safetensors) or .gguf file", &f.model, false);
     ap.section("engine options");
     ap.option("--quant", "COMP=FMT[,...]",
@@ -486,12 +494,18 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
               &f.embed_host, "on", [](std::string_view v) { return one_of(v, {"auto", "on", "off"}); });
     ap.alias("--no-embed-host", "--embed-host", "off");
     ap.toggle("--kv-grow", "on|off", "grow KV cache on demand via CUDA VMM (default: on, bare: on)",
-              &f.kv_grow, "on", [](std::string_view v) { return one_of(v, {"on", "off"}); });
+              &f.kv_grow, "on", accepts_on_off);
     ap.alias("--no-kv-grow", "--kv-grow", "off");
     ap.option("--kv-host-budget", "SIZE|auto|off", "pinned host-RAM KV parking budget", &f.kv_host_budget);
     ap.option("--vram-budget", "SIZE|auto",
               "VRAM cap, e.g. 8gb, 12gb, 16gb (auto: free VRAM); MoE experts spill to pinned host RAM",
               &f.vram_budget);
+    ap.toggle("--use-moe-cache-profile", "on|off",
+              "use the tuned 2360-slot Qwen4 MoE cache profile (default: off, bare: on)",
+              &f.use_moe_cache_profile, "on", accepts_on_off);
+    ap.toggle("--moe-cache-frequency", "on|off",
+              "use frequency-based eviction with the tuned Qwen4 Q4_K_M cache profile (default: off, bare: on)",
+              &f.moe_cache_frequency, "on", accepts_on_off);
     ap.option("--kv-disk", "off|auto|DIR",
               "NVMe KV parking (auto: $SEPPIA_KV_DISK_DIR or ~/.cache/seppia/kv)", &f.kv_disk);
     ap.alias("--kv-disk-dir", "--kv-disk");
@@ -507,9 +521,6 @@ void add_engine_flags(ArgParser& ap, EngineFlags& f) {
     ap.advanced_option("--moe-host-mb", "MiB|SIZE|auto|off",
                        "MoE expert bytes kept in pinned host RAM (auto: fit --vram-budget)",
                        &f.moe_host_mb);
-    ap.advanced_flag("--moe-cache-frequency",
-                     "use frequency-based MoE eviction with the sm_75 Qwen4 Q4_K_M cache profile (default: LRU)",
-                     &f.moe_cache_frequency);
     ap.advanced_option("--min-confidence", "F",
                        "minimum draft token probability threshold [0, 1] (0 disables adaptive cutoff)",
                        &f.min_confidence);
@@ -615,12 +626,7 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
         else if (v == "auto") opt.overrides.is_embed_host.reset();
         else parse::fail("--embed-host", f.embed_host, "expected auto, on, or off");
     }
-    if (ap.given("--kv-grow")) {
-        const std::string v = parse::ascii_lower(f.kv_grow);
-        if (v == "on") opt.kv_grow = true;
-        else if (v == "off") opt.kv_grow = false;
-        else parse::fail("--kv-grow", f.kv_grow, "expected on or off");
-    }
+    if (ap.given("--kv-grow")) opt.kv_grow = parse_on_off("--kv-grow", f.kv_grow);
     if (ap.given("--vision")) {
         const std::string v = parse::ascii_lower(f.vision);
         if (v == "on") opt.overrides.has_vision = true;
@@ -675,7 +681,12 @@ Options build_engine_options(const ArgParser& ap, const EngineFlags& f, bool def
     if (ap.given("--kv-host-budget")) parse_host_budget(f.kv_host_budget, opt.tier);
     if (ap.given("--vram-budget")) opt.vram_budget_bytes = parse_vram_budget("--vram-budget", f.vram_budget);
     if (ap.given("--moe-host-mb")) opt.moe_host_bytes = parse_moe_host("--moe-host-mb", f.moe_host_mb);
-    if (ap.given("--moe-cache-frequency")) opt.moe_cache_frequency = f.moe_cache_frequency;
+    if (ap.given("--moe-cache-frequency")) {
+        opt.moe_cache_frequency = parse_on_off("--moe-cache-frequency", f.moe_cache_frequency);
+    }
+    if (ap.given("--use-moe-cache-profile")) {
+        opt.use_moe_cache_profile = parse_on_off("--use-moe-cache-profile", f.use_moe_cache_profile);
+    }
     bool kv_disk_disabled = false;
     if (ap.given("--kv-disk")) {
         const std::string v = parse::ascii_lower(f.kv_disk);
