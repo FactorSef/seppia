@@ -44,6 +44,7 @@ struct ExpertMatrix {
     int cols = 0;
     weights::ExpertFormat fmt = weights::ExpertFormat::nvfp4;
     std::vector<float> decoded;
+    std::vector<float> decoded_exact;
     std::optional<DeviceArray<uint8_t>> codes;
     std::optional<DeviceArray<uint8_t>> scales;
     std::optional<DeviceArray<float>> row_scales;
@@ -66,14 +67,16 @@ ExpertMatrix make_expert_matrix(Rng& rng, int rows, int cols, weights::ExpertFor
         for (int e = 0; e < k_e_alloc; ++e) {
             factor[e] = static_cast<float>(rng.uniform(0.5, 1.5) * (sd / 0.03) * 0.002 / 448.0 * 64.0);
         }
+        m.decoded_exact.resize(n);
         for (int e = 0; e < k_e_alloc; ++e) {
             for (int r = 0; r < rows; ++r) {
                 const std::size_t row_idx = static_cast<std::size_t>(e) * rows + r;
                 model::dequant_nvfp4_native_row_f32(
                     &codes[row_idx * (cols / 2)], &scales[row_idx * (cols / 16)], cols,
-                    &m.decoded[row_idx * cols], factor[e]);
+                    &m.decoded_exact[row_idx * cols], factor[e]);
                 for (int c = 0; c < cols; ++c) {
-                    m.decoded[row_idx * cols + c] = round_bf16_f32(m.decoded[row_idx * cols + c]);
+                    m.decoded[row_idx * cols + c] =
+                        round_bf16_f32(m.decoded_exact[row_idx * cols + c]);
                 }
             }
         }
@@ -141,6 +144,27 @@ ExpertMatrix make_expert_matrix(Rng& rng, int rows, int cols, weights::ExpertFor
                     std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
                 }
                 model::dequant_row_f32(weights::Storage::q4_k, rp, cols, &m.decoded[row_idx * cols]);
+                for (int c = 0; c < cols; ++c) {
+                    m.decoded[row_idx * cols + c] = round_bf16_f32(m.decoded[row_idx * cols + c]);
+                }
+            }
+        }
+        m.codes.emplace(raw);
+    } else if (fmt == weights::ExpertFormat::iq4_nl) {
+        const std::size_t row_bytes =
+            weights::storage_bytes(weights::Storage::iq4_nl, static_cast<std::size_t>(cols)).value();
+        std::vector<uint8_t> raw(static_cast<std::size_t>(k_e_alloc) * rows * row_bytes);
+        for (int e = 0; e < k_e_alloc; ++e) {
+            for (int r = 0; r < rows; ++r) {
+                const std::size_t row_idx = static_cast<std::size_t>(e) * rows + r;
+                uint8_t* rp = raw.data() + row_idx * row_bytes;
+                for (int b = 0; b < cols / 32; ++b) {
+                    kq::BlockIQ4_NL blk{};
+                    blk.d = f32_to_f16(static_cast<float>(sd / 64.0 * rng.uniform(0.5, 1.5)));
+                    for (uint8_t& q : blk.qs) q = static_cast<uint8_t>(rng.next() & 0xFFu);
+                    std::memcpy(rp + b * sizeof(blk), &blk, sizeof(blk));
+                }
+                model::dequant_row_f32(weights::Storage::iq4_nl, rp, cols, &m.decoded[row_idx * cols]);
                 for (int c = 0; c < cols; ++c) {
                     m.decoded[row_idx * cols + c] = round_bf16_f32(m.decoded[row_idx * cols + c]);
                 }
@@ -300,27 +324,33 @@ bool test_dequant(const GpuContext& ctx, const ExpertMatrix& w) {
 
 bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w13,
                          const ExpertMatrix& w2, weights::GateUpLayout layout, int m,
-                         gpu::MoeDownPath down_path) {
+                         gpu::MoeDownPath down_path, int sms_override = 0) {
     const weights::Expert ex = make_expert_desc(w13, w2, layout);
     const std::vector<float> x = randn_bf16(rng, static_cast<std::size_t>(m) * k_h, 1.0);
     const std::vector<int32_t> idx = make_routing(rng, m);
     DeviceArray<uint16_t> dx(to_bf16(x)), dact(static_cast<std::size_t>(m) * k_topk * k_i);
     DeviceArray<int32_t> didx(idx);
 
-    moe::up(dx.get(), m, didx.get(), ex, dact.get(), nn::moe_policy(ctx.facts, ctx.paths), ctx.stream.get());
+    gpu::Facts facts = ctx.facts;
+    if (sms_override > 0) facts.sms = sms_override;
+    moe::up(dx.get(), m, didx.get(), ex, dact.get(), nn::moe_policy(facts, ctx.paths), ctx.stream.get());
     ctx.sync();
 
     const bool split = (layout == weights::GateUpLayout::split);
     const auto got_act = bf16_download(dact);
     std::vector<double> ref_act(static_cast<std::size_t>(m) * k_topk * k_i), rnd_act(ref_act.size());
+    const auto& w13_ref =
+        (m == 1 && !split && w13.fmt == weights::ExpertFormat::nvfp4 && !w13.decoded_exact.empty())
+            ? w13.decoded_exact
+            : w13.decoded;
     for (int mi = 0; mi < m; ++mi) {
         for (int k = 0; k < k_topk; ++k) {
             const int e = idx[static_cast<std::size_t>(mi) * k_topk + k];
             for (int i = 0; i < k_i; ++i) {
                 const int gr = split ? i : (2 * i);
                 const int ur = split ? (k_i + i) : (2 * i + 1);
-                const float* grow = &w13.decoded[(static_cast<std::size_t>(e) * 2 * k_i + gr) * k_h];
-                const float* urow = &w13.decoded[(static_cast<std::size_t>(e) * 2 * k_i + ur) * k_h];
+                const float* grow = &w13_ref[(static_cast<std::size_t>(e) * 2 * k_i + gr) * k_h];
+                const float* urow = &w13_ref[(static_cast<std::size_t>(e) * 2 * k_i + ur) * k_h];
                 double g = 0.0, u = 0.0;
                 for (int h = 0; h < k_h; ++h) {
                     const double xv = x[static_cast<std::size_t>(mi) * k_h + h];
@@ -377,19 +407,23 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
     gpu::Paths p = ctx.paths;
     p.moe_down_nvfp4 = down_path;
     p.moe_down_mxfp8 = down_path;
-    const moe::WorkspaceBytes wb = moe::workspace_bytes(nn::moe_policy(ctx.facts, p), 8, 256);
+    const moe::WorkspaceBytes wb = moe::workspace_bytes(nn::moe_policy(facts, p), 8, 256);
     DeviceArray<uint8_t> scratch(wb.scratch_bytes);
     DeviceArray<uint32_t> counters(wb.counter_bytes / sizeof(uint32_t));
     moe::Workspace ws{scratch.get(), scratch.bytes(), counters.get(), counters.bytes()};
 
     moe::down(dact2.get(), m, didx.get(), dwts.get(), ex, dcw.get(), dst.get(), dout.get(),
-              dhist.get(), ws, nn::moe_policy(ctx.facts, p), ctx.stream.get());
+              dhist.get(), ws, nn::moe_policy(facts, p), ctx.stream.get());
     ctx.sync();
 
     const auto got_hist = dhist.download();
     const auto got_out = dout.download();
     const auto got_st = dst.download();
 
+    const auto& w2_ref =
+        (m == 1 && w2.fmt == weights::ExpertFormat::nvfp4 && !w2.decoded_exact.empty())
+            ? w2.decoded_exact
+            : w2.decoded;
     std::vector<double> ref_hist(got_hist.size()), rnd_hist(got_hist.size());
     for (int mi = 0; mi < m; ++mi) {
         for (int c = 0; c < k_h; ++c) {
@@ -398,7 +432,7 @@ bool test_decode_up_down(const GpuContext& ctx, Rng& rng, const ExpertMatrix& w1
             double sum_hi = 0.0;
             for (int k = 0; k < k_topk; ++k) {
                 const int e = idx[static_cast<std::size_t>(mi) * k_topk + k];
-                const float* row = &w2.decoded[(static_cast<std::size_t>(e) * k_h + c) * k_i];
+                const float* row = &w2_ref[(static_cast<std::size_t>(e) * k_h + c) * k_i];
                 double y = 0.0;
                 for (int i = 0; i < k_i; ++i) {
                     y += static_cast<double>(row[i]) * act2[(static_cast<std::size_t>(mi) * k_topk + k) * k_i + i];
@@ -1275,8 +1309,11 @@ void run_moe_bench(const GpuContext& ctx) {
             ex_pool.push_back(ex);
         }
 
-        for (int m : {1, 8}) {
-            const int u = m == 1 ? sh.top_k : u8;
+        const bool is_inkling = (sh.hidden == 2304 && sh.inter == 1152 && sh.experts == 128);
+        const std::vector<std::pair<int, int>> cases =
+            is_inkling ? std::vector<std::pair<int, int>>{{1, sh.top_k}, {2, 14}, {4, 24}, {6, 31}, {8, u8}}
+                       : std::vector<std::pair<int, int>>{{1, sh.top_k}, {8, u8}};
+        for (const auto& [m, u] : cases) {
             const int sets_per_copy = std::max(1, sh.experts / u);
             const int total_slots = sets_per_copy * copies;
             std::vector<DeviceArray<int32_t>> didx_pool;
@@ -1839,6 +1876,28 @@ int main() {
                                       gpu::MoeDownPath::fused_persistent);
         }
         {
+            Rng rng_spec(20261211);
+            for (int sms : {82, 128, 188}) {
+                ok &= test_decode_up_down(ctx, rng_spec, w13_nv, w2_nv,
+                                          weights::GateUpLayout::interleaved, 1,
+                                          gpu::MoeDownPath::split_k, sms);
+                ok &= test_decode_up_down(ctx, rng_spec, w13_mx, w2_mx,
+                                          weights::GateUpLayout::interleaved, 1,
+                                          gpu::MoeDownPath::fused_persistent, sms);
+                ok &= test_decode_up_down(ctx, rng_spec, w13_mx, w2_mx,
+                                          weights::GateUpLayout::interleaved, 2,
+                                          gpu::MoeDownPath::fused_persistent, sms);
+            }
+            for (int m : {2, 6}) {
+                ok &= test_decode_up_down(ctx, rng_spec, w13_nv, w2_nv,
+                                          weights::GateUpLayout::interleaved, m,
+                                          gpu::MoeDownPath::split_k);
+                ok &= test_decode_up_down(ctx, rng_spec, w13_mx, w2_mx,
+                                          weights::GateUpLayout::interleaved, m,
+                                          gpu::MoeDownPath::fused_persistent);
+            }
+        }
+        {
             constexpr moe::Shape k_q4 = nn::moe_shape(ModelConfig::qwen4_35b_a3b());
             const ExpertMatrix q4_w13_iq4xs =
                 make_expert_matrix(rng, 2 * k_q4.inter, k_q4.hidden, weights::ExpertFormat::iq4_xs, 0.03);
@@ -1945,10 +2004,10 @@ int main() {
             ok &= test_topk_nonfinite(ctx);
             auto run_arb = [&](const moe::Shape& sh, weights::GateUpLayout layout,
                                std::initializer_list<weights::ExpertFormat> fmts,
-                               bool conv_on_bf16 = false) {
+                               bool conv_on_bf16 = false, double sd = 0.03) {
                 for (auto fmt : fmts) {
-                    const ExpertMatrix w13 = make_expert_matrix(arb_rng, 2 * sh.inter, sh.hidden, fmt, 0.03);
-                    const ExpertMatrix w2 = make_expert_matrix(arb_rng, sh.hidden, sh.inter, fmt, 0.03);
+                    const ExpertMatrix w13 = make_expert_matrix(arb_rng, 2 * sh.inter, sh.hidden, fmt, sd);
+                    const ExpertMatrix w2 = make_expert_matrix(arb_rng, sh.hidden, sh.inter, fmt, sd);
                     ok &= test_arbitrary_decode(ctx, arb_rng, sh, w13, w2, layout, 1);
                     ok &= test_arbitrary_decode(ctx, arb_rng, sh, w13, w2, layout, 4,
                                                 conv_on_bf16 && fmt == weights::ExpertFormat::bf16);
@@ -1968,6 +2027,14 @@ int main() {
             run_arb({.hidden = 1024, .inter = 512, .experts = 16, .top_k = 2, .softcap_act = false},
                     weights::GateUpLayout::split,
                     {weights::ExpertFormat::bf16, weights::ExpertFormat::nvfp4});
+            for (auto layout : {weights::GateUpLayout::split, weights::GateUpLayout::interleaved}) {
+                run_arb({.hidden = 1024, .inter = 512, .experts = 16, .top_k = 2, .softcap_act = false},
+                        layout,
+                        {weights::ExpertFormat::q4_k, weights::ExpertFormat::q5_k,
+                         weights::ExpertFormat::q6_k, weights::ExpertFormat::iq4_nl,
+                         weights::ExpertFormat::iq4_xs},
+                        false, 0.003);
+            }
         }
 
         SEPPIA_TEST_CHECK(ok);

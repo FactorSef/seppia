@@ -4,6 +4,7 @@
 #include "core/parse.h"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
 #include <cstddef>
 #include <cstdint>
@@ -231,13 +232,22 @@ bool cgroup_controllers_has_memory(std::string_view controllers) noexcept {
     return false;
 }
 
-std::size_t ram_override_bytes() noexcept {
-    const std::string raw = env_var("SEPPIA_HOST_RAM_MB");
-    if (raw.empty()) return 0;
+std::optional<std::size_t> parse_env_mib(const char* name) noexcept {
+    const std::string raw = env_var(name);
+    if (raw.empty()) return std::nullopt;
     char* end = nullptr;
     const long long mb = std::strtoll(raw.c_str(), &end, 10);
-    if (end == raw.c_str() || *end != 0 || mb <= 0) return 0;
+    if (end == raw.c_str() || *end != 0) return std::nullopt;
+    if (mb <= 0) return std::size_t{0};
+    constexpr std::size_t k_max_mb = std::numeric_limits<std::size_t>::max() >> 20;
+    if (static_cast<std::size_t>(mb) >= k_max_mb) {
+        return std::numeric_limits<std::size_t>::max();
+    }
     return static_cast<std::size_t>(mb) << 20;
+}
+
+std::size_t ram_override_bytes() noexcept {
+    return parse_env_mib("SEPPIA_HOST_RAM_MB").value_or(0);
 }
 
 #if !defined(_WIN32) && !defined(__APPLE__)
@@ -392,6 +402,88 @@ std::size_t query_reclaimable_ws_bytes() noexcept {
         }
     }
     return 0;
+}
+
+// NT SystemPageFileInformationEx (144) SYSTEM_PAGEFILE_INFORMATION_EX ABI layout
+// (x64 sizeof == 40); sizes in pages.
+struct PagefileInfoEx {
+    ULONG next_entry_offset;
+    ULONG total_size;
+    ULONG total_in_use;
+    ULONG peak_usage;
+    USHORT name_length;
+    USHORT name_maximum_length;
+    PWSTR name_buffer;
+    ULONG minimum_size;
+    ULONG maximum_size;
+};
+#ifdef _WIN64
+static_assert(sizeof(PagefileInfoEx) == 40 && offsetof(PagefileInfoEx, name_buffer) == 24 &&
+              offsetof(PagefileInfoEx, maximum_size) == 36);
+#endif
+
+constexpr ULONG k_system_pagefile_information_ex = 144;
+constexpr std::size_t k_pagefile_info_bytes = 4096;
+constexpr std::size_t k_max_pagefiles = 16;
+
+std::optional<detail::Pagefile> parse_pagefile(const PagefileInfoEx& e, const std::byte* buf,
+                                               std::size_t buf_bytes) noexcept {
+    const auto name_at = reinterpret_cast<std::uintptr_t>(e.name_buffer);
+    const auto buf_at = reinterpret_cast<std::uintptr_t>(buf);
+    if (name_at < buf_at || name_at - buf_at > buf_bytes ||
+        e.name_length > buf_bytes - (name_at - buf_at)) {
+        return std::nullopt;
+    }
+    const std::optional<wchar_t> drive =
+        detail::pagefile_drive(std::wstring_view(e.name_buffer, e.name_length / sizeof(wchar_t)));
+    if (!drive) return std::nullopt;
+    const wchar_t root[] = {*drive, L':', L'\\', L'\0'};
+    ULARGE_INTEGER free_bytes{};
+    if (!GetDiskFreeSpaceExW(root, nullptr, nullptr, &free_bytes)) return std::nullopt;
+    const std::size_t pg = page_size_bytes();
+    return detail::Pagefile{static_cast<std::size_t>(e.total_size) * pg,
+                            static_cast<std::size_t>(e.maximum_size) * pg,
+                            static_cast<std::size_t>(free_bytes.QuadPart), *drive};
+}
+
+bool job_limits_memory() noexcept {
+    BOOL in_job = FALSE;
+    if (!IsProcessInJob(GetCurrentProcess(), nullptr, &in_job)) return true;
+    if (!in_job) return false;
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION limits{};
+    if (!QueryInformationJobObject(nullptr, JobObjectExtendedLimitInformation, &limits,
+                                   static_cast<DWORD>(sizeof(limits)), nullptr)) {
+        return true;
+    }
+    return (limits.BasicLimitInformation.LimitFlags &
+            (JOB_OBJECT_LIMIT_PROCESS_MEMORY | JOB_OBJECT_LIMIT_JOB_MEMORY)) != 0;
+}
+
+std::size_t query_pagefile_growth_bytes() noexcept {
+    if (job_limits_memory()) return 0;
+    using NtQuerySysInfoFn = LONG(WINAPI*)(ULONG, PVOID, ULONG, PULONG);
+    static const NtQuerySysInfoFn nt_query = []() noexcept -> NtQuerySysInfoFn {
+        HMODULE ntdll = GetModuleHandleW(L"ntdll.dll");
+        return ntdll ? reinterpret_cast<NtQuerySysInfoFn>(
+                           GetProcAddress(ntdll, "NtQuerySystemInformation"))
+                     : nullptr;
+    }();
+    if (!nt_query) return 0;
+    alignas(8) std::byte buf[k_pagefile_info_bytes];
+    ULONG ret_len = 0;
+    const LONG status = nt_query(k_system_pagefile_information_ex, buf,
+                                 static_cast<ULONG>(sizeof(buf)), &ret_len);
+    if (status < 0 || ret_len > sizeof(buf)) return 0;
+    std::array<detail::Pagefile, k_max_pagefiles> files{};
+    std::size_t count = 0;
+    for (std::size_t off = 0; count < files.size() && off + sizeof(PagefileInfoEx) <= ret_len;) {
+        PagefileInfoEx e{};
+        std::memcpy(&e, buf + off, sizeof(e));
+        if (const auto file = parse_pagefile(e, buf, ret_len)) files[count++] = *file;
+        if (e.next_entry_offset == 0) break;
+        off += e.next_entry_offset;
+    }
+    return detail::pagefile_growth_bytes(std::span(files.data(), count));
 }
 
 std::string win_alloc_error(const char* fn, std::size_t bytes) {
@@ -600,7 +692,8 @@ HostMemInfo host_mem_info() noexcept {
     st.dwLength = sizeof(st);
     if (GlobalMemoryStatusEx(&st)) {
         info.total_bytes = static_cast<std::size_t>(st.ullTotalPhys);
-        info.commit_available_bytes = static_cast<std::size_t>(st.ullAvailPageFile);
+        info.commit_available_bytes =
+            static_cast<std::size_t>(st.ullAvailPageFile) + query_pagefile_growth_bytes();
         const std::size_t raw_avail = static_cast<std::size_t>(st.ullAvailPhys);
         const std::size_t reclaim = query_reclaimable_ws_bytes();
         const std::size_t capped_reclaim =
@@ -785,21 +878,39 @@ HostMemInfo clamp_cgroup_mem(HostMemInfo info, const CgroupMemCap& cg) noexcept 
     return info;
 }
 
+std::optional<wchar_t> pagefile_drive(std::wstring_view nt_path) noexcept {
+    const std::size_t colon = nt_path.find(L":\\");
+    if (colon == std::wstring_view::npos || colon == 0) return std::nullopt;
+    if (colon >= 2 && nt_path[colon - 2] != L'\\') return std::nullopt;
+    const wchar_t letter = nt_path[colon - 1];
+    if (letter >= L'a' && letter <= L'z') return static_cast<wchar_t>(letter - L'a' + L'A');
+    if (letter >= L'A' && letter <= L'Z') return letter;
+    return std::nullopt;
+}
+
+std::size_t pagefile_growth_bytes(std::span<const Pagefile> files) noexcept {
+    std::size_t growth = 0;
+    for (std::size_t i = 0; i < files.size(); ++i) {
+        const wchar_t drive = files[i].drive;
+        auto on_drive = [drive](const Pagefile& f) noexcept { return f.drive == drive; };
+        const std::span<const Pagefile> earlier = files.first(i);
+        if (std::any_of(earlier.begin(), earlier.end(), on_drive)) continue;
+        std::size_t room = 0;
+        for (const Pagefile& f : files.subspan(i)) {
+            if (on_drive(f) && f.max_bytes > f.size_bytes) room += f.max_bytes - f.size_bytes;
+        }
+        const std::size_t free_bytes = files[i].drive_free_bytes;
+        const std::size_t usable_bytes =
+            free_bytes > k_pagefile_reserve_bytes ? free_bytes - k_pagefile_reserve_bytes : 0;
+        growth += std::min(room, usable_bytes);
+    }
+    return growth;
+}
+
 }  // namespace detail
 
 std::size_t host_pin_limit_bytes() noexcept {
-    if (const std::string raw = env_var("SEPPIA_HOST_PIN_LIMIT_MB"); !raw.empty()) {
-        char* end = nullptr;
-        const long long mb = std::strtoll(raw.c_str(), &end, 10);
-        if (end != raw.c_str() && *end == 0) {
-            if (mb <= 0) return 0;
-            constexpr std::size_t k_max_mb = std::numeric_limits<std::size_t>::max() >> 20;
-            if (static_cast<std::size_t>(mb) >= k_max_mb) {
-                return std::numeric_limits<std::size_t>::max();
-            }
-            return static_cast<std::size_t>(mb) << 20;
-        }
-    }
+    if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_LIMIT_MB")) return *bytes;
     const std::size_t total = ram_total_bytes();
     if (total == 0) return std::numeric_limits<std::size_t>::max();
     constexpr std::size_t k_os_reserve_bytes = std::size_t{4} << 30;
@@ -813,6 +924,7 @@ std::size_t host_pin_limit_bytes() noexcept {
 }
 
 std::size_t host_pin_headroom_bytes() noexcept {
+    if (const auto bytes = parse_env_mib("SEPPIA_HOST_PIN_HEADROOM_MB")) return *bytes;
     const std::size_t total = ram_total_bytes();
     if (total == 0) return 0;
     constexpr std::size_t k_small_host_bytes = std::size_t{4} << 30;

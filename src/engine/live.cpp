@@ -1,17 +1,21 @@
 #include "seppia/engine.h"
 
 #include "core/cuda_check.h"
+#include "core/heap.h"
 #include "core/log.h"
 #include "core/math.h"
 #include "core/os.h"
 #include "core/parse.h"
 #include "core/perf.h"
+#include "core/stream.h"
 #include "engine/session.h"
 #include "engine/options.h"
 #include "image/image.h"
 #include "models/common/dflash2.h"
 #include "models/common/model.h"
 #include "models/common/registry.h"
+#include "models/inkling2/inkling2.h"
+#include "models/qwen4/qwen4.h"
 
 #include <cuda_runtime.h>
 
@@ -31,6 +35,85 @@
 #include <vector>
 
 namespace seppia {
+
+void register_builtin_models() {
+    static std::once_flag once;
+    std::call_once(once, [] {
+        models::inkling2::register_family();
+        models::qwen4::register_family();
+    });
+}
+
+models::RuntimeConfig make_runtime_config(const ResolvedOptions& resolved, const gpu::Facts& facts,
+                                          bool allow_pruned_unembed, bool enable_spec) {
+    models::RuntimeConfig cfg{};
+    cfg.model_path = resolved.options.model_path;
+    cfg.vision_path = resolved.options.vision_path;
+    cfg.ple_path = resolved.options.ple_path;
+    cfg.ple_io = resolved.options.ple_io;
+    cfg.ple_cache_bytes = resolved.options.ple_cache_bytes;
+    cfg.loras = resolved.options.loras;
+    cfg.vision_disabled = resolved.options.overrides.has_vision.has_value() &&
+                          !*resolved.options.overrides.has_vision;
+    const auto detected = models::detect_model(cfg.model_path);
+    if ((resolved.options.use_moe_cache_profile || resolved.options.moe_cache_frequency) &&
+        (detected.family != models::ArchFamily::qwen4 || enable_spec ||
+         resolved.options.overrides.drafter != draft::Kind::none || !cfg.loras.empty())) {
+        throw std::invalid_argument("MoE cache tuning requires Qwen4 with --drafter none and no LoRA");
+    }
+    cfg.model = detected.config;
+    cfg.facts = facts;
+    cfg.profile = resolved.profile;
+    cfg.policy = resolved.weight_policy;
+    cfg.max_ctx_tokens = resolved.profile.ctx.tokens;
+    cfg.cap_ctx_tokens = resolved.profile.ctx.tokens;
+    cfg.use_cuda_graphs = resolved.options.use_cuda_graphs;
+    cfg.use_pruned_unembed = allow_pruned_unembed;
+    cfg.kv_grow = resolved.options.kv_grow;
+    if (cfg.kv_grow && !cuda::vmm_supported()) {
+        cfg.kv_grow = false;
+        static std::once_flag vmm_warn_once;
+        std::call_once(vmm_warn_once, [] {
+            log::info("cuda: VMM unavailable on device (e.g. Windows TCC); disabling --kv-grow "
+                      "and using contiguous cudaMalloc fallback");
+        });
+        perf::state().note("vmm_fallback",
+                           "cuda: VMM unavailable on device; disabled --kv-grow");
+    }
+    cfg.enable_spec = enable_spec;
+    cfg.vram_budget_bytes = resolved.vram_budget_bytes;
+    cfg.moe_host_bytes = resolved.options.moe_host_bytes;
+    cfg.moe_cache_frequency = resolved.options.moe_cache_frequency;
+    cfg.use_moe_cache_profile = resolved.options.use_moe_cache_profile;
+    return cfg;
+}
+
+std::size_t free_vram_bytes() {
+    std::size_t free_bytes = 0;
+    std::size_t total_bytes = 0;
+    CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
+    return free_bytes;
+}
+
+int fit_ctx_or_throw(const ResolvedOptions& resolved, std::size_t margin_bytes, const char* caller,
+                     const ModelConfig& model, std::optional<kv::Format> kv_override) {
+    const gpu::Profile& profile = resolved.profile;
+    if (profile.ctx.mode != gpu::CtxMode::auto_fit) return profile.ctx.tokens;
+    std::size_t free_bytes = free_vram_bytes();
+    if (resolved.options.vram_budget_bytes > 0 && resolved.free_vram_bytes >= free_bytes) {
+        const std::size_t used = resolved.free_vram_bytes - free_bytes;
+        const std::size_t left = resolved.vram_budget_bytes > used ? resolved.vram_budget_bytes - used : 0;
+        free_bytes = std::min(free_bytes, left + margin_bytes);
+    }
+    const kv::Format kv_fmt = kv_override.value_or(profile.precision.kv);
+    const int fitted = gpu::fit_ctx(free_bytes, margin_bytes, kv_fmt, profile.ctx.tokens, model);
+    if (fitted < 16) {
+        throw std::runtime_error(std::string(caller) +
+                                 ": insufficient free VRAM to fit minimum context");
+    }
+    return fitted;
+}
+
 namespace {
 
 constexpr std::size_t k_auto_fit_margin_bytes = std::size_t{320} << 20;
@@ -164,8 +247,10 @@ class LiveEngine final : public Engine {
             has_native_mtp &&
             (drafter_kind == draft::Kind::mtp || drafter_kind == draft::Kind::dspark ||
              (drafter_kind == draft::Kind::hybrid && !has_dflash2_path));
+        const std::size_t fit_margin_bytes =
+            k_auto_fit_margin_bytes + runtime_->finalize_reserve_bytes();
         const int draft_ctx =
-            fit_ctx_or_throw(resolved, k_auto_fit_margin_bytes, "open_engine", runtime_->config(),
+            fit_ctx_or_throw(resolved, fit_margin_bytes, "open_engine", runtime_->config(),
                              runtime_->kv_format());
         if (drafter_kind != draft::Kind::none) {
             log::progress("load", "done=0 total=0 label=" +
@@ -183,7 +268,7 @@ class LiveEngine final : public Engine {
         log::progress("load", "done=0 total=0 label=warmup");
         const int fitted_ctx =
             drafter_ ? std::min(draft_ctx,
-                                fit_ctx_or_throw(resolved, k_auto_fit_margin_bytes, "open_engine",
+                                fit_ctx_or_throw(resolved, fit_margin_bytes, "open_engine",
                                                  runtime_->config(), runtime_->kv_format()))
                      : draft_ctx;
         runtime_->finalize_ctx_and_graphs(fitted_ctx);
@@ -329,6 +414,7 @@ class LiveEngine final : public Engine {
                 stats.prefill_s = seconds_since(t_req);
                 stats.ttft_s = stats.prefill_s;
                 stats.finish = FinishReason::cancelled;
+                cuda::drain_teardown(runtime_->stream());
                 session_->forget_state();
                 finalize_request_metrics(stats);
                 return stats;
@@ -357,11 +443,7 @@ class LiveEngine final : public Engine {
                     saw_first = true;
                 }
                 generated.insert(generated.end(), chunk.begin(), chunk.end());
-                const bool keep_going = on_tokens ? on_tokens(chunk) : true;
-                if (is_first && keep_going && budget > 1) {
-                    session_->park_checkpoint_async();
-                }
-                return keep_going;
+                return on_tokens ? on_tokens(chunk) : true;
             };
 
             const models::SpecStats dec =
@@ -394,6 +476,7 @@ class LiveEngine final : public Engine {
             finalize_request_metrics(stats);
             return stats;
         } catch (...) {
+            cuda::drain_teardown(runtime_->stream());
             session_->forget_state();
             refresh_vram_cache();
             throw;
@@ -426,6 +509,7 @@ class LiveEngine final : public Engine {
             refresh_vram_cache();
             return out;
         } catch (...) {
+            cuda::drain_teardown(runtime_->stream());
             session_->forget_state();
             refresh_vram_cache();
             throw;

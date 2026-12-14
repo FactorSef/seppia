@@ -385,7 +385,11 @@ void Qwen4Runtime::allocate_state(int ctx_tokens) {
         }
     }
 
-    state_->kv_grow_active = cfg_.kv_grow && ctx_tokens > k_kv_grow_init_tokens;
+    const bool has_vmm = cuda::vmm_supported();
+    if (cfg_.kv_grow && !has_vmm) {
+        perf::state().note("vmm_fallback", "qwen4: VMM unavailable; disabled --kv-grow");
+    }
+    state_->kv_grow_active = cfg_.kv_grow && has_vmm && ctx_tokens > k_kv_grow_init_tokens;
     state_->init_mapped_ctx = state_->kv_grow_active ? k_kv_grow_init_tokens : ctx_tokens;
     state_->mapped_ctx = 0;
     set_kv_mapped_tokens(state_->init_mapped_ctx);
@@ -898,7 +902,7 @@ void Qwen4Runtime::allocate_scratch() {
         return mp.total_bytes();
     };
     const auto measure_wide = [&](int m_wide) -> std::size_t {
-        if (!state_->spec_deferred_ready || kv::is_sealed(state_->kv_fmt)) return 0;
+        if (!state_->spec_deferred_ready) return 0;
         const int k_heads = model_.gdn_k_heads > 0 ? model_.gdn_k_heads : k_gdn_k_heads;
         const int v_heads = model_.gdn_v_heads > 0 ? model_.gdn_v_heads : k_gdn_v_heads;
         const int head_dim = model_.gdn_head_dim > 0 ? model_.gdn_head_dim : k_gdn_head_dim;
@@ -907,6 +911,10 @@ void Qwen4Runtime::allocate_scratch() {
             model_.indexer_kv_heads > 0 ? model_.indexer_kv_heads : k_idx_kv_heads;
         const int idx_hd = model_.indexer_head_dim > 0 ? model_.indexer_head_dim : k_idx_head_dim;
         nn::Ctx mw = nn::Ctx::measure();
+        if (kv::is_sealed(state_->kv_fmt) && state_->num_full > 0) {
+            (void)mw.alloc_ws(static_cast<std::size_t>(state_->num_full) * 2 *
+                              kv::seal_win_visit_bytes(model_));
+        }
         auto hc_state = mw.alloc<__nv_bfloat16>(m_wide, hc_dim);
         auto hc_norm = mw.alloc<__nv_bfloat16>(m_wide, hc_dim);
         if (num_taps_ > 0) (void)mw.alloc<uint16_t>(m_wide, num_taps_ * model_.hidden);
@@ -1078,22 +1086,30 @@ void Qwen4Runtime::shrink_kv_mapped(int target_tokens) {
     }
 }
 
+bool Qwen4Runtime::can_use_pruned_unembed() const noexcept {
+    if (!cfg_.use_pruned_unembed || weights_ == nullptr) return false;
+    const weights::Dense& w = weights_->lm_head;
+    if (w.data == nullptr || w.row_map != nullptr ||
+        !kernels::head::pruned::is_supported_cols(w.cols)) {
+        return false;
+    }
+    return w.format == weights::DenseFormat::q6_k || w.format == weights::DenseFormat::int8 ||
+           w.format == weights::DenseFormat::fp8 || w.format == weights::DenseFormat::bf16;
+}
+
+std::size_t Qwen4Runtime::finalize_reserve_bytes() const noexcept {
+    if (!can_use_pruned_unembed() || (state_ != nullptr && state_->pruned_unembed.ready)) {
+        return 0;
+    }
+    const weights::Dense& w = weights_->lm_head;
+    return kernels::head::pruned::reserve_bytes(std::min(w.rows, model_.vocab_size), w.cols);
+}
+
 void Qwen4Runtime::init_pruned_unembed() {
-    if (!cfg_.use_pruned_unembed || state_->pruned_unembed.ready || cfg_.facts.cc_major >= 10) {
+    if (!can_use_pruned_unembed() || state_->pruned_unembed.ready) {
         return;
     }
     const weights::Dense& w = weights_->lm_head;
-    if (kernels::dense::supports_s8tc_q6k_topk(w, 1, 1)) {
-        return;
-    }
-    if (w.data == nullptr || w.row_map != nullptr ||
-        !kernels::head::pruned::is_supported_cols(w.cols)) {
-        return;
-    }
-    if (w.format != weights::DenseFormat::q6_k && w.format != weights::DenseFormat::int8 &&
-        w.format != weights::DenseFormat::fp8 && w.format != weights::DenseFormat::bf16) {
-        return;
-    }
     const int rows = std::min(w.rows, model_.vocab_size);
     const std::size_t idx_bytes = kernels::head::pruned::index_bytes(rows, w.cols).total_bytes;
     const std::size_t ws_bytes =
@@ -1104,12 +1120,15 @@ void Qwen4Runtime::init_pruned_unembed() {
     CUDA_CHECK(cudaMemGetInfo(&free_bytes, &total_bytes));
     if (idx_bytes == 0 || ws_bytes == 0 ||
         free_bytes < idx_bytes + ws_bytes + k_pruned_headroom_bytes) {
+        perf::state().note("pruned_unembed_oom",
+                           "qwen4: insufficient free VRAM for pruned unembed index");
         return;
     }
     state_->pruned_unembed.index_buf = cuda::DeviceBuffer(idx_bytes);
     state_->pruned_unembed.ws_buf = cuda::DeviceBuffer(ws_bytes);
     state_->pruned_unembed.index = kernels::head::pruned::bind_index(
-        state_->pruned_unembed.index_buf.data(), idx_bytes, rows, w.cols);
+        state_->pruned_unembed.index_buf.data(), idx_bytes, rows, w.cols, cfg_.facts.sms,
+        kernels::head::pruned::default_mma_mode(cfg_.facts.cc_major));
     state_->pruned_unembed.ws =
         kernels::head::pruned::Workspace{state_->pruned_unembed.ws_buf.data(), ws_bytes};
     state_->pruned_unembed.weights = w;

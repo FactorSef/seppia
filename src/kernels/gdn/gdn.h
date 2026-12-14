@@ -24,6 +24,7 @@ struct Shape {
     int conv_k = 4;
     float rms_eps = 1e-6f;
     HeadMap head_map = HeadMap::grouped;
+    bool persist_state_l2 = false;
 
     [[nodiscard]] constexpr int key_dim() const noexcept { return k_heads * head_dim; }
     [[nodiscard]] constexpr int value_dim() const noexcept { return v_heads * head_dim; }
@@ -143,6 +144,13 @@ bool recurrent_step_fused_norm_gated_q8(
     __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters, int tokens,
     cudaStream_t stream, __half* state_snapshots = nullptr, int commit_tokens = -1,
     int snap_tokens = -1, int ba_stride = 0);
+
+bool recurrent_step_conv_norm_gated_q8(
+    const Shape& shape, const __nv_bfloat16* qkv_raw, const float* conv_w, float* conv_state,
+    const __nv_bfloat16* a, const __nv_bfloat16* b, const float* a_log, const float* dt_bias,
+    bool a_is_neg_exp, const float* state_in, float* state_out, const __nv_bfloat16* z,
+    const float* norm_w, __nv_bfloat16* out, int32_t* q8_qs, float* q8_ds, int32_t* head_counters,
+    cudaStream_t stream);
 
 bool recurrent_step_deferred_norm_gated_q8(
     const Shape& shape, const __nv_bfloat16* q, const __nv_bfloat16* k, const __nv_bfloat16* v,

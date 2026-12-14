@@ -8,6 +8,7 @@
 
 #include <cstddef>
 #include <limits>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 
@@ -53,6 +54,17 @@ inline void dispatch_m_step(int m, const char* msg, Fn&& fn) {
     }
 }
 
+template <class Fn, class... Cs>
+inline void bool_pack_step(Fn&& fn, std::tuple<Cs...>) {
+    fn(Cs{}...);
+}
+
+template <class Fn, class... Cs, class... Rest>
+inline void bool_pack_step(Fn&& fn, std::tuple<Cs...>, bool b, Rest... rest) {
+    if (b) bool_pack_step(fn, std::tuple<Cs..., std::true_type>{}, rest...);
+    else bool_pack_step(fn, std::tuple<Cs..., std::false_type>{}, rest...);
+}
+
 }  // namespace detail
 
 template <class Fn>
@@ -61,10 +73,43 @@ inline void dispatch_bool(bool flag, Fn&& fn) {
     else fn(std::false_type{});
 }
 
+template <class Fn, class... Bools>
+inline void for_bools(Fn&& fn, Bools... bs) {
+    detail::bool_pack_step(std::forward<Fn>(fn), std::tuple<>{}, static_cast<bool>(bs)...);
+}
+
 template <int k_min = 1, int k_max = 8, class Fn>
 inline void dispatch_m(int m, const char* msg, Fn&& fn) {
     detail::dispatch_m_step<k_min, k_max>(m, msg, std::forward<Fn>(fn));
 }
+
+constexpr int pick_persistent_grid(int total_tasks, int tasks_per_cta, int sms,
+                                   int max_ctas_per_sm) noexcept {
+    const int max_ctas = (total_tasks + tasks_per_cta - 1) / tasks_per_cta;
+    const int cap = sms * max_ctas_per_sm;
+    if (sms <= 0 || max_ctas <= cap) return max_ctas;
+    for (int c = max_ctas_per_sm; c >= 1; --c) {
+        if ((max_ctas % (sms * c)) == 0) return sms * c;
+    }
+    if (max_ctas < 2 * cap) return max_ctas;
+    return cap;
+}
+
+constexpr bool has_high_tail(int total, int rows_per_cta, int sms) noexcept {
+    if (sms <= 0 || total <= 0 || rows_per_cta <= 0) return false;
+    const int blocks = (total + rows_per_cta - 1) / rows_per_cta;
+    return ((blocks + sms - 1) / sms) * sms * rows_per_cta > (total * 5) / 4;
+}
+
+static_assert(pick_persistent_grid(9216, 8, 82, 4) == 328);
+static_assert(pick_persistent_grid(9216, 8, 128, 4) == 384);
+static_assert(pick_persistent_grid(9216, 8, 170, 4) == 1152);
+static_assert(pick_persistent_grid(9216, 8, 188, 4) == 1152);
+static_assert(pick_persistent_grid(4096, 8, 82, 3) == 246);
+static_assert(pick_persistent_grid(4096, 8, 128, 3) == 256);
+static_assert(pick_persistent_grid(4096, 8, 188, 3) == 512);
+static_assert(pick_persistent_grid(4608, 8, 188, 8) == 576);
+static_assert(pick_persistent_grid(6912, 8, 188, 8) == 864);
 
 inline void set_dynamic_smem_once(const void* kernel, std::size_t smem_bytes,
                                   bool max_carveout = false) {

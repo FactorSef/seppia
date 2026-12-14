@@ -10,6 +10,7 @@
 #include "kernels/head/head.h"
 #include "kernels/head/pruned_unembed.h"
 #include "kernels/moe/moe.h"
+#include "models/common/graph.h"
 #include "models/common/model.h"
 #include "models/common/spec_helpers.h"
 #include "models/inkling2/arch.h"
@@ -61,6 +62,104 @@ struct TreeSpecRuntime {
         verify_ready = false;
         accept_ready = false;
         bound_prop = nullptr;
+    }
+};
+
+struct TopkGraphKey {
+    int top_k = 0;
+    bool use_pruned = false;
+    bool operator==(const TopkGraphKey&) const noexcept = default;
+};
+
+struct TopkGraphPayload {
+    int32_t* ids_dev = nullptr;
+    float* vals_dev = nullptr;
+};
+
+struct DFlashTreeGraphKey {
+    const void* tree_spec_dev = nullptr;
+    const void* pruned_ws = nullptr;
+    int top_k = 0;
+    int max_ctx_tokens = 0;
+    kv::Format kv_format = kv::Format::int8;
+    bool is_greedy = true;
+    bool record_taps = false;
+    bool operator==(const DFlashTreeGraphKey&) const noexcept = default;
+};
+
+struct DFlashTreeOut {
+    kernels::head::AcceptResult accept;
+    kernels::TreeCommit commit;
+    int32_t emitted[kernels::k_max_tree_nodes];
+};
+
+struct DFlashTreeRuntime {
+    cuda::DeviceBuffer dev_buf;
+    cuda::PinnedHost host_buf;
+    int32_t* argmax_dev = nullptr;
+    int32_t* topk_ids_dev = nullptr;
+    float* topk_vals_dev = nullptr;
+    DFlashTreeOut* out_dev = nullptr;
+    DFlashTreeOut* out_host = nullptr;
+    cuda::Event fork_event;
+    cuda::Event join_event;
+    model::GraphCache<DFlashTreeGraphKey, std::monostate, 8> graphs;
+    bool ready = false;
+    bool host_pinned = false;
+    bool warmed = false;
+    kv::Format warmed_kv = kv::Format::bf16;
+};
+
+struct WideVerifyRuntime {
+    cuda::DeviceBuffer dev_buf;
+    cuda::PinnedHost host_buf;
+    int max_tokens = 0;
+    bool initialized = false;
+    bool is_sealed = false;
+    BlockTables tables{};
+    const float** block_ptr_pool_dev = nullptr;
+    void* scratch_base = nullptr;
+    std::size_t scratch_bytes = 0;
+    uint16_t* xf_dev = nullptr;
+    uint16_t* taps_dev = nullptr;
+    uint16_t* hist_k_base = nullptr;
+    uint16_t* hist_v_base = nullptr;
+    uint16_t* hist_attn_base = nullptr;
+    uint16_t* hist_mlp_base = nullptr;
+    uint16_t* ring_k_base = nullptr;
+    uint16_t* ring_v_base = nullptr;
+    uint16_t* full_k_base = nullptr;
+    uint16_t* full_v_base = nullptr;
+    uint16_t* seal_win_k_base = nullptr;
+    uint16_t* seal_win_v_base = nullptr;
+    int32_t* argmax_dev = nullptr;
+    int32_t* topk_ids_dev = nullptr;
+    float* topk_vals_dev = nullptr;
+    int32_t* results_host = nullptr;
+
+    uint16_t* hist_k(int v) const noexcept {
+        return hist_k_base + static_cast<std::size_t>(v) * max_tokens * k_kv_dim;
+    }
+    uint16_t* hist_v(int v) const noexcept {
+        return hist_v_base + static_cast<std::size_t>(v) * max_tokens * k_kv_dim;
+    }
+    uint16_t* hist_attn(int v) const noexcept {
+        return hist_attn_base + static_cast<std::size_t>(v) * max_tokens * k_hidden;
+    }
+    uint16_t* hist_mlp(int v) const noexcept {
+        return hist_mlp_base + static_cast<std::size_t>(v) * max_tokens * k_hidden;
+    }
+    uint16_t* ring_k(int ri) const noexcept {
+        return ring_k_base + static_cast<std::size_t>(ri) * max_tokens * k_kv_dim;
+    }
+    uint16_t* ring_v(int ri) const noexcept {
+        return ring_v_base + static_cast<std::size_t>(ri) * max_tokens * k_kv_dim;
+    }
+    uint16_t* full_k(int fi) const noexcept {
+        return full_k_base + static_cast<std::size_t>(fi) * max_tokens * k_kv_dim;
+    }
+    uint16_t* full_v(int fi) const noexcept {
+        return full_v_base + static_cast<std::size_t>(fi) * max_tokens * k_kv_dim;
     }
 };
 
@@ -138,6 +237,7 @@ class Inkling2Runtime final : public ModelRuntime {
     draft::SharedWeights shared_drafter_weights() const noexcept override;
     kernels::head::pruned::Handle pruned_unembed() const noexcept;
     void bind_drafter(draft::Drafter* drafter) override;
+    std::size_t finalize_reserve_bytes() const noexcept override;
     void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
     void reset_state() override;
     void set_inputs(std::span<const int32_t> tokens, int position) override;
@@ -173,8 +273,14 @@ class Inkling2Runtime final : public ModelRuntime {
 
   private:
     void init_segments();
+    bool can_use_pruned_unembed() const noexcept;
+    void emit_topk_head1(nn::Ctx& c, int top_k, bool use_pruned, int32_t*& ids_out,
+                         float*& vals_out);
+    void run_topk_step1(int top_k, bool use_pruned, const kernels::head::SamplingParams& params,
+                        kernels::head::SamplerRng& rng);
     void sample_one_row(const float* logits_dev, const kernels::head::SamplingParams& params,
                         kernels::head::SamplerRng& rng, int32_t* out_dev, Stream s);
+    void argmax_logits(const float* logits_dev, int rows, int32_t* out_dev, Stream s);
     int32_t sample_host_token(const float* logits_dev, const kernels::head::SamplingParams& sp,
                               kernels::head::SamplerRng& rng, MappedControlBlock* host_blk,
                               MappedControlBlock* dev_blk, cuda::Event& done, Stream s);
@@ -198,11 +304,15 @@ class Inkling2Runtime final : public ModelRuntime {
                             const float* write, const edit::Visit& prev_mlp_edit, bool msgs,
                             bool record_taps, int& tap, uint16_t* taps, float* msgs_buf,
                             float* y, const nn::Workspace& blas_ws, const gpu::Paths& paths,
-                            const gpu::Paths& no_pdl_paths);
+                            const gpu::Paths& no_pdl_paths, const WideVerifyRuntime* wide);
     void prefill_visit_moe(nn::Ctx& c, int v, int t_len, const Layer& layer, const BlockTables* bt,
                            const float* hid, bool boundary, bool msgs, const float* msgs_buf,
                            const float* y, float* part, float* y2, const nn::Workspace& blas_ws,
-                           const gpu::Paths& paths);
+                           const gpu::Paths& paths, const WideVerifyRuntime* wide);
+    void run_chunk_pass(nn::Ctx& c, int max_chunk, int t_len, int pos0, bool record_taps,
+                        const std::vector<ChunkImageSpan>& chunk_imgs,
+                        std::span<const int32_t> chunk_tokens, const BlockTables* bt,
+                        const WideVerifyRuntime* wide, uint16_t*& taps_io, uint16_t*& xf_io);
     void prefill_chunk(nn::Ctx& c, int max_chunk, int t_len, int pos0, bool record_taps,
                        const std::vector<ChunkImageSpan>& chunk_imgs,
                        std::span<const int32_t> chunk_tokens, draft::Drafter* drafter,
@@ -245,10 +355,46 @@ class Inkling2Runtime final : public ModelRuntime {
     void emit_greedy_verify_branch(Stream cs, int m, const draft::Proposal& branch_prop,
                                    int32_t* argmax_dst, bool is_forced,
                                    MappedControlBlock* dev_blk);
-    void prepare_spec_graphs(bool use_greedy_switch, bool use_tree_spec, bool forced,
-                             const kernels::control::Widths& widths,
+    void prepare_spec_graphs(bool use_greedy_switch, bool use_tree_spec, bool use_device_overlap,
+                             bool forced, const kernels::control::Widths& widths,
                              const draft::Proposal& fixed_prop, draft::Drafter& drafter,
-                             draft::DeviceDrafter* dspark, MappedControlBlock* dev_blk, Stream s);
+                             MappedControlBlock* dev_blk, Stream s);
+
+    void ensure_dflash_tree(Stream s);
+    void verify_dflash_tree_round(const kernels::TreeSpec* tree_spec_dev, bool is_greedy,
+                                  bool record_taps, const kernels::head::SamplingParams& sp,
+                                  kernels::head::SamplerRng& rng, Stream s, int& acc_out,
+                                  std::span<int32_t> round_tokens,
+                                  std::array<uint8_t, 8>& round_path);
+
+    bool ensure_wide_verify(Stream s);
+    std::size_t measure_wide_scratch(int max_t);
+    void verify_wide_round(std::span<const int32_t> batch_tokens, int pos0, bool record_taps,
+                           bool is_greedy, bool use_pruned_topk,
+                           const kernels::head::SamplingParams& sp, kernels::head::SamplerRng& rng,
+                           const LogitModifier& modifier, TokenConstraint* constraint,
+                           draft::Drafter& drafter, Stream s, int& acc_out, int32_t& next_tok_out);
+    void commit_wide_state(int pos0, int t_len, int commit_len, Stream s);
+    int finish_linear_verify(int m, MappedControlBlock* host_blk, MappedControlBlock* dev_blk,
+                             std::span<int32_t> round_tokens, Stream s);
+    void verify_constrained_round(int32_t anchor, int pos, int rem_ctx, const draft::Proposal& prop,
+                                  const kernels::head::SamplingParams& sp,
+                                  kernels::head::SamplerRng& rng, const LogitModifier& modifier,
+                                  TokenConstraint* constraint, MappedControlBlock* host_blk,
+                                  MappedControlBlock* dev_blk, Stream s, int& m_out, int& acc_out,
+                                  std::span<int32_t> round_tokens);
+    void verify_linear_round(int rem_ctx, bool can_switch, bool greedy, bool forced,
+                             bool has_modifiers, bool use_pruned_topk, int generated_tokens,
+                             const Sampling& sampling, const kernels::control::Widths& widths,
+                             const draft::Proposal& prop, const kernels::head::SamplingParams& sp,
+                             const kernels::head::SamplingParams& sp_topk,
+                             kernels::head::SamplerRng& rng, const LogitModifier& modifier,
+                             MappedControlBlock* host_blk, MappedControlBlock* dev_blk, Stream s,
+                             int& m_out, int& acc_out, std::span<int32_t> round_tokens);
+    void commit_round_state(int pos, int m, int acc, int commit_len, bool is_wide,
+                            bool round_is_tree, bool round_is_dflash_tree, bool allow_async_tree,
+                            uint16_t* taps_m, const std::array<uint8_t, 8>& round_path,
+                            bool& tree_commit_pending, Stream s);
 
     RuntimeConfig cfg_;
     weights::Policy resolved_policy_;
@@ -273,11 +419,14 @@ class Inkling2Runtime final : public ModelRuntime {
     std::array<cuda::Event, 2> chain_done_;
     std::array<cuda::Graph, k_decode_widths.size()> step_graphs_;
     cuda::Graph greedy_step1_graph_;
+    model::GraphCache<TopkGraphKey, TopkGraphPayload, 8> topk_step1_graphs_;
     cuda::Graph verify_switch_graph_;
     bool has_verify_switch_ = false;
     std::array<bool, k_decode_widths.size()> width_enabled_{true, false, false, false, false};
     std::array<bool, k_decode_widths.size()> step_has_history_{false, true, true, true, true};
     std::vector<int> verify_widths_;
+    DFlashTreeRuntime dflash_tree_{};
+    WideVerifyRuntime wide_{};
 };
 
 }  // namespace seppia::models::inkling2

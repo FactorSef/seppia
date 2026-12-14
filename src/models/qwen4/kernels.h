@@ -120,10 +120,15 @@ struct PleDeviceParams {
 static_assert(std::is_trivially_copyable_v<PleDeviceParams>);
 static_assert(!std::is_polymorphic_v<PleDeviceParams>);
 
-void ple_uva_gather_dequant_iq4_nl(const void* table_dev, const PleDeviceParams& params,
-                                   const int32_t* tokens_dev, const int32_t* prev_tokens_dev,
-                                   const int8_t* tree_parent_dev, int tokens,
-                                   __nv_bfloat16* out_bf16, cudaStream_t stream);
+constexpr bool supports_ple_uva_storage(weights::Storage storage) noexcept {
+    return storage == weights::Storage::iq4_nl || storage == weights::Storage::q4_1 ||
+           storage == weights::Storage::q8_0;
+}
+
+void ple_uva_gather_dequant(weights::Storage storage, const void* table_dev,
+                            const PleDeviceParams& params, const int32_t* tokens_dev,
+                            const int32_t* prev_tokens_dev, const int8_t* tree_parent_dev,
+                            int tokens, __nv_bfloat16* out_bf16, cudaStream_t stream);
 
 void dequant_ple_scalar(const void* src, weights::Storage storage, float scale, int elems,
                         __nv_bfloat16* dst, cudaStream_t stream);

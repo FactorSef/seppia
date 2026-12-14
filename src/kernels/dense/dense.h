@@ -163,6 +163,8 @@ void quantize_int8_rows(const void* w_bf16, int rows, int cols, void* out_int8, 
 void split_q8_0(const void* src_raw, std::size_t num_blocks, void* dst_qs, void* dst_ds,
                 Stream stream);
 
+void pack_bf16_to_q8_0(const void* src_bf16, int rows, int cols, void* dst_raw, Stream stream);
+
 constexpr bool s8tc_supports_format(weights::DenseFormat fmt) noexcept {
     switch (fmt) {
         case weights::DenseFormat::q4_0:
@@ -302,6 +304,10 @@ struct Gates {
     const void* w_down = nullptr;
     const void* w_forget = nullptr;
     const void* w_gain = nullptr;
+    const float* w_down_scales = nullptr;
+    const float* w_forget_scales = nullptr;
+    const float* w_gain_scales = nullptr;
+    weights::DenseFormat weight_format = weights::DenseFormat::bf16;
     const float* norm_w = nullptr;
     void* out_bf16 = nullptr;
     float* out_f32 = nullptr;

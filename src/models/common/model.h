@@ -58,6 +58,8 @@ struct RuntimeConfig {
     std::filesystem::path model_path;
     std::optional<std::filesystem::path> vision_path;
     std::optional<std::filesystem::path> ple_path;
+    PleIoPreference ple_io = PleIoPreference::auto_pick;
+    std::optional<std::size_t> ple_cache_bytes;
     std::vector<std::pair<std::filesystem::path, float>> loras;
     bool vision_disabled = false;
     ModelConfig model = ModelConfig::inkling2_mini();
@@ -125,6 +127,7 @@ class ModelRuntime {
         return nullptr;
     }
     virtual void bind_drafter(draft::Drafter* drafter) = 0;
+    virtual std::size_t finalize_reserve_bytes() const noexcept { return 0; }
     virtual void finalize_ctx_and_graphs(int fitted_ctx_tokens) = 0;
     virtual void reset_state() = 0;
 
@@ -155,8 +158,6 @@ class ModelRuntime {
         drafter.save_checkpoint(stream());
     }
     virtual void sync_draft_checkpoint() {}
-    virtual Stream draft_stream() const noexcept { return stream(); }
-    virtual bool supports_async_park() const noexcept { return false; }
     virtual void restore_device_checkpoint() = 0;
     virtual std::vector<int32_t> checkpoint_metadata() const { return {}; }
     virtual bool can_adopt_device_checkpoint(std::span<const int32_t> metadata,

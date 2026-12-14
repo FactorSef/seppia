@@ -409,6 +409,7 @@ class Qwen4Runtime final : public ModelRuntime {
     std::unique_ptr<draft::Drafter> make_native_drafter(
         draft::Kind kind, const draft::Settings& settings, int max_ctx_tokens) override;
     void bind_drafter(draft::Drafter* drafter) override;
+    std::size_t finalize_reserve_bytes() const noexcept override;
     void finalize_ctx_and_graphs(int fitted_ctx_tokens) override;
     void reset_state() override;
 
@@ -436,11 +437,6 @@ class Qwen4Runtime final : public ModelRuntime {
     void save_device_checkpoint() override;
     void save_drafter_checkpoint(draft::Drafter& drafter) override;
     void sync_draft_checkpoint() override { sync_pending_draft_prompt(); }
-    Stream draft_stream() const noexcept override {
-        return (state_->prefill_draft_pending && state_->aux_stream) ? state_->aux_stream.get()
-                                                                     : stream_.get();
-    }
-    bool supports_async_park() const noexcept override { return !kv::is_sealed(state_->kv_fmt); }
     void restore_device_checkpoint() override;
     std::vector<int32_t> checkpoint_metadata() const override;
     bool can_adopt_device_checkpoint(std::span<const int32_t> metadata,
@@ -495,6 +491,7 @@ class Qwen4Runtime final : public ModelRuntime {
 
     void allocate_state(int ctx_tokens);
     void allocate_scratch();
+    bool can_use_pruned_unembed() const noexcept;
     void init_pruned_unembed();
     void ensure_kv_capacity(int needed_tokens);
     void set_kv_mapped_tokens(int target_tokens);
