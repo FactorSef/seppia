@@ -92,6 +92,23 @@ void parse_gguf(const gguf::File& file, std::string_view pfx, ModelConfig& cfg) 
 
 }
 
+bool matches_moe_cache_model(const gguf::File* file, const ModelConfig& model) noexcept {
+    constexpr auto k_profile = ModelConfig::qwen4_35b_a3b();
+    if (file == nullptr || model.hidden != k_profile.hidden || model.inter_size != k_profile.inter_size ||
+        model.experts != k_profile.experts || model.top_k != k_profile.top_k) {
+        return false;
+    }
+
+    std::string_view expected = "qwen435ba3b";
+    for (char ch : file->kv_string("general.name").value_or("")) {
+        const char lower = ch >= 'A' && ch <= 'Z' ? static_cast<char>(ch + ('a' - 'A')) : ch;
+        if ((lower < 'a' || lower > 'z') && (lower < '0' || lower > '9')) continue;
+        if (expected.empty() || expected.front() != lower) return false;
+        expected.remove_prefix(1);
+    }
+    return expected.empty();
+}
+
 const Family& family() noexcept {
     static constexpr Family k_family{
         .id = ArchFamily::qwen4,

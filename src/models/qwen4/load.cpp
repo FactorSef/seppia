@@ -1,6 +1,7 @@
 #include "models/qwen4/placement.h"
 #include "models/qwen4/mtp.h"
 #include "models/qwen4/internal.h"
+#include "models/qwen4/probe.h"
 
 #include "core/cuda_check.h"
 #include "core/uploader.h"
@@ -2380,9 +2381,8 @@ bool apply_tuned_slots(const Weights& w, const RuntimeConfig& cfg, const ModelCo
     static_assert(std::accumulate(k_q4_k_m_slots.begin(), k_q4_k_m_slots.end(), 0) == 2360);
 
     auto& plan = residency.plan;
-    if (cfg.enable_spec || !cfg.loras.empty() || gguf == nullptr || residency.elastic_full ||
-        gguf->kv_string("general.name").value_or("") != "Qwen4-35B-A3B" ||
-        model.hidden != 2048 || model.inter_size != 512 || model.experts != 256 || model.top_k != 8 ||
+    if (cfg.enable_spec || !cfg.loras.empty() || residency.elastic_full ||
+        !matches_moe_cache_model(gguf, model) ||
         plan.slots.size() != k_iq4_xs_slots.size() || w.layers.size() != plan.slots.size() ||
         !std::all_of(plan.slots.begin(), plan.slots.end(), [](int slots) { return slots == k_uniform_slots; })) {
         return false;
@@ -2553,9 +2553,8 @@ CheckpointLoad load_checkpoint_weights(const RuntimeConfig& cfg, const ModelConf
     checkpoint::Bundle bundle(cfg.model_path, extra);
     const auto* gguf = bundle.gguf();
     if (cfg.moe_cache_frequency &&
-        (gguf == nullptr || gguf->kv_string("general.name").value_or("") != "Qwen4-35B-A3B" ||
+        (!matches_moe_cache_model(gguf, model) ||
          gguf->kv_u64("general.file_type") != k_q4_k_m_file_type ||
-         model.hidden != 2048 || model.inter_size != 512 || model.experts != 256 || model.top_k != 8 ||
          cfg.enable_spec || !cfg.loras.empty())) {
         throw std::invalid_argument("--moe-cache-frequency on requires Qwen4-35B-A3B Q4_K_M with --drafter none and no LoRA");
     }

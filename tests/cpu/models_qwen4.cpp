@@ -4,6 +4,7 @@
 #include "models/qwen4/arch.h"
 #include "models/qwen4/mtp_window.h"
 #include "models/qwen4/ple.h"
+#include "models/qwen4/probe.h"
 #include "seppia/gpu.h"
 #include "seppia/kv.h"
 #include "gguf_writer.h"
@@ -19,8 +20,10 @@
 #include <fstream>
 #include <span>
 #include <string>
+#include <string_view>
 #include <thread>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace {
@@ -130,6 +133,35 @@ void test_classify_and_detect() {
     const models::DetectedModel gg = models::detect_model(gguf_path);
     SEPPIA_TEST_CHECK(gg.family == models::ArchFamily::qwen4);
     verify_qwen4_config(gg.config);
+}
+
+void test_moe_cache_model_name() {
+    constexpr std::array<std::pair<std::string_view, bool>, 8> k_cases{{
+        {"Qwen4-35B-A3B", true},
+        {"Qwen435BA3B", true},
+        {"qwen4_35b.a3b", true},
+        {"Qwen4\xe2\x80\x94" "35B\xe2\x88\x92" "A3B", true},
+        {"Qwen4 35B A3B", true},
+        {"Qwen3-35B-A3B", false},
+        {"Qwen4-35B-A30B", false},
+        {"", false},
+    }};
+    const test::TempDir tmp("seppia_qwen4_cache_name");
+    const auto path = tmp.child("weights.gguf");
+    const ModelConfig model = ModelConfig::qwen4_35b_a3b();
+    ModelConfig wrong_shape = model;
+    --wrong_shape.experts;
+    for (const auto& [name, matches] : k_cases) {
+        test::GgufWriter writer;
+        writer.header(0, 1);
+        writer.kv_str("general.name", name);
+        writer.pad_to(32);
+        writer.write_to(path);
+        const gguf::File file(path);
+        SEPPIA_TEST_EQ(q4::matches_moe_cache_model(&file, model), matches);
+        SEPPIA_TEST_CHECK(!q4::matches_moe_cache_model(&file, wrong_shape));
+    }
+    SEPPIA_TEST_CHECK(!q4::matches_moe_cache_model(nullptr, model));
 }
 
 void test_layer_pattern() {
@@ -864,6 +896,7 @@ void test_ple_fp8_sharded_and_planes() {
 int main() {
     return seppia::test::run("models_qwen4", [] {
         test_classify_and_detect();
+        test_moe_cache_model_name();
         test_layer_pattern();
         test_ple_hash_parity();
         test_ple_host_table_gather_and_pretouch();
